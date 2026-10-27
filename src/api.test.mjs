@@ -164,15 +164,49 @@ test("student check-in sends the expected same-origin request and parses JSON", 
     )
   }
 
-  const result = await attendanceApi.mark("CSC1001")
+  const result = await attendanceApi.mark(
+    "CSC1001",
+    "d2c3d5d0-1000-4000-8000-000000000001",
+  )
 
   assert.equal(requestUrl, "/api/attendance")
   assert.equal(requestOptions.method, "POST")
   assert.equal(requestOptions.credentials, "same-origin")
   assert.deepEqual(JSON.parse(requestOptions.body), {
     registerNumber: "CSC1001",
+    attemptId: "d2c3d5d0-1000-4000-8000-000000000001",
   })
   assert.equal(result.attendance.status, "entry_recorded")
+})
+
+test("student register-number submission accepts a check-out response", async () => {
+  let requestBody
+  globalThis.fetch = async (_url, options) => {
+    requestBody = JSON.parse(options.body)
+    return new Response(
+      JSON.stringify({
+        attendance: {
+          id: 12,
+          markedAt: "2026-10-16T08:00:00.000Z",
+          exitTime: "2026-10-16T12:00:00.000Z",
+          status: "checked_out",
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )
+  }
+
+  const result = await attendanceApi.mark(
+    "CSC1001",
+    "d2c3d5d0-1000-4000-8000-000000000006",
+  )
+
+  assert.deepEqual(requestBody, {
+    registerNumber: "CSC1001",
+    attemptId: "d2c3d5d0-1000-4000-8000-000000000006",
+  })
+  assert.equal(result.attendance.status, "checked_out")
+  assert.equal(result.attendance.exitTime, "2026-10-16T12:00:00.000Z")
 })
 
 test("student second check-in keeps approval pending and uses the authenticated completion route", async () => {
@@ -207,7 +241,10 @@ test("student second check-in keeps approval pending and uses the authenticated 
     )
   }
 
-  const pending = await attendanceApi.mark("CSC1001")
+  const pending = await attendanceApi.mark(
+    "CSC1001",
+    "d2c3d5d0-1000-4000-8000-000000000002",
+  )
   const completed = await attendanceApi.completeSecondCheckIn()
 
   assert.equal(pending.attendance.status, "second_check_in_pending")
@@ -253,7 +290,7 @@ test("attendance API reports an empty success response instead of throwing a JSO
   globalThis.fetch = async () => new Response("", { status: 200 })
 
   await assert.rejects(
-    attendanceApi.mark("CSC1001"),
+    attendanceApi.mark("CSC1001", "d2c3d5d0-1000-4000-8000-000000000003"),
     (error) =>
       error instanceof ApiError &&
       error.status === 502 &&
@@ -271,7 +308,7 @@ test("attendance API reports malformed JSON with a useful service error", async 
     })
 
   await assert.rejects(
-    attendanceApi.mark("CSC1001"),
+    attendanceApi.mark("CSC1001", "d2c3d5d0-1000-4000-8000-000000000004"),
     (error) =>
       error instanceof ApiError &&
       error.status === 502 &&
@@ -288,7 +325,7 @@ test("attendance API reports non-JSON server errors without exposing the respons
     })
 
   await assert.rejects(
-    attendanceApi.mark("CSC1001"),
+    attendanceApi.mark("CSC1001", "d2c3d5d0-1000-4000-8000-000000000005"),
     (error) =>
       error instanceof ApiError &&
       error.status === 502 &&
@@ -346,6 +383,25 @@ test("student create and edit payloads include course and class timing", async (
   await studentApi.create(student)
   await studentApi.update(1, student)
   assert.deepEqual(bodies, [student, student])
+})
+
+test("permanent student removal uses the protected same-origin DELETE route", async () => {
+  let requestUrl
+  let requestOptions
+  globalThis.fetch = async (url, options) => {
+    requestUrl = url
+    requestOptions = options
+    return new Response(JSON.stringify({ deleted: true, studentId: 8 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })
+  }
+
+  const result = await studentApi.remove(8)
+  assert.equal(requestUrl, "/api/students/8")
+  assert.equal(requestOptions.method, "DELETE")
+  assert.equal(requestOptions.credentials, "same-origin")
+  assert.equal(result.deleted, true)
 })
 
 test("calendar event create and update use persistent protected API routes", async () => {
@@ -428,6 +484,30 @@ test("monthly Excel API returns a same-origin authenticated workbook response", 
   assert.equal(requestOptions.credentials, "same-origin")
   assert.equal(requestOptions.headers["X-Requested-With"], "CSCAttendance")
   assert.deepEqual([...new Uint8Array(await workbook.arrayBuffer())], [0x50, 0x4b, 0x03, 0x04])
+})
+
+test("monthly register Excel API encodes the selected month and course", async () => {
+  let requestUrl
+  let requestOptions
+  globalThis.fetch = async (url, options) => {
+    requestUrl = url
+    requestOptions = options
+    return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+      status: 200,
+      headers: {
+        "Content-Type":
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      },
+    })
+  }
+
+  await reportApi.monthlyRegister("2028-02", "Office Automation & Tally")
+  assert.equal(
+    requestUrl,
+    "/api/admin/reports/monthly-register.xlsx?month=2028-02&course=Office+Automation+%26+Tally",
+  )
+  assert.equal(requestOptions.credentials, "same-origin")
+  assert.equal(requestOptions.headers["X-Requested-With"], "CSCAttendance")
 })
 
 test("daily and month-end Excel APIs request authenticated same-origin workbooks", async () => {

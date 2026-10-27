@@ -55,6 +55,7 @@ function StudentManagement() {
     useState<"all" | "active" | "inactive">("all")
   const [isLoading, setIsLoading] = useState(true)
   const [isSaving, setIsSaving] = useState(false)
+  const [deletingStudentId, setDeletingStudentId] = useState<number | null>(null)
   const [isExporting, setIsExporting] = useState(false)
   const [error, setError] = useState("")
   const [isFormOpen, setIsFormOpen] = useState(false)
@@ -268,6 +269,34 @@ function StudentManagement() {
     }
   }
 
+  const deleteStudent = async (student: Student) => {
+    const confirmed = window.confirm(
+      `Permanently delete ${student.name} (${student.registerNumber}) and all linked attendance history? This cannot be undone.`,
+    )
+    if (!confirmed) return
+
+    setError("")
+    setDeletingStudentId(student.id)
+    try {
+      await studentApi.remove(student.id)
+      setStudents((current) => current.filter((item) => item.id !== student.id))
+      setSummaries((current) => {
+        const next = { ...current }
+        delete next[student.id]
+        return next
+      })
+      if (historyStudent?.id === student.id) setHistoryStudent(null)
+    } catch (deleteError) {
+      setError(
+        deleteError instanceof Error
+          ? deleteError.message
+          : "Unable to permanently delete this student.",
+      )
+    } finally {
+      setDeletingStudentId(null)
+    }
+  }
+
   const normalizedSearch = search.trim().toLocaleLowerCase()
   const filteredStudents = students.filter((student) => {
     const matchesSearch = [
@@ -290,7 +319,8 @@ function StudentManagement() {
           <h2>Student records</h2>
           <p>
             Add, edit, and manage student access. Deactivated students and their
-            attendance history are retained.
+            attendance history are retained. Permanent deletion also removes
+            linked attendance history.
           </p>
         </div>
         <Button onClick={openNewStudentForm}>
@@ -581,6 +611,15 @@ function StudentManagement() {
                         >
                           {student.active ? "Deactivate" : "Activate"}
                         </button>
+                        <button
+                          className="student-action deactivate-action"
+                          disabled={deletingStudentId === student.id}
+                          onClick={() => void deleteStudent(student)}
+                        >
+                          {deletingStudentId === student.id
+                            ? "Deleting..."
+                            : "Delete permanently"}
+                        </button>
                       </div>
                     </td>
                   </tr>
@@ -720,6 +759,8 @@ function AttendanceManagement() {
   const [reportMonth, setReportMonth] = useState(() =>
     indiaDateInputValue().slice(0, 7),
   )
+  const [reportCourse, setReportCourse] = useState("")
+  const [reportStudents, setReportStudents] = useState<Student[]>([])
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] =
     useState<"all" | "present" | "completed">("all")
@@ -727,13 +768,34 @@ function AttendanceManagement() {
   const [error, setError] = useState("")
   const [reportError, setReportError] = useState("")
   const [exportingReport, setExportingReport] = useState<
-    "daily" | "month-end" | null
+    "daily" | "register" | null
   >(null)
   const [processingId, setProcessingId] = useState<number | null>(null)
   const refreshSequence = useRef(0)
   const hasLoaded = useRef(false)
   const dashboardSequence = useRef(0)
   const monthlySummarySequence = useRef(0)
+
+  useEffect(() => {
+    let cancelled = false
+    studentApi
+      .list()
+      .then(({ students }) => {
+        if (!cancelled) setReportStudents(students)
+      })
+      .catch((loadError: unknown) => {
+        if (!cancelled) {
+          setReportError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Unable to load courses for the monthly register.",
+          )
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const refreshAttendance = useCallback(
     async (showLoading = false) => {
@@ -859,6 +921,32 @@ function AttendanceManagement() {
     (record) => statusFilter === "all" || record.status === statusFilter,
   )
   const overallMonthlyCounts = overallAttendanceCounts(monthlySummaries)
+  const reportStudentIds = new Set(
+    reportStudents
+      .filter((student) => !reportCourse || student.course === reportCourse)
+      .map((student) => student.id),
+  )
+  const monthlyRegisterPresentDays = monthlySummaries.reduce(
+    (count, summary) =>
+      count +
+      (reportCourse && !reportStudentIds.has(summary.studentId)
+        ? 0
+        : summary.presentDays),
+    0,
+  )
+  const reportDaysInMonth = (() => {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(reportMonth)) return 0
+    const [year, month] = reportMonth.split("-").map(Number)
+    const monthEnd = new Date(0)
+    monthEnd.setUTCHours(0, 0, 0, 0)
+    monthEnd.setUTCFullYear(year, month, 0)
+    return monthEnd.getUTCDate()
+  })()
+  const reportCourses = [
+    ...new Set(
+      reportStudents.map((student) => student.course.trim()).filter(Boolean),
+    ),
+  ].sort((first, second) => first.localeCompare(second))
 
   const markExit = async (record: AttendanceRecord) => {
     setProcessingId(record.id)
@@ -877,18 +965,20 @@ function AttendanceManagement() {
     }
   }
 
-  const downloadReport = async (kind: "daily" | "month-end") => {
+  const downloadReport = async (
+    kind: "daily" | "register",
+  ) => {
     setExportingReport(kind)
     setReportError("")
     try {
       const workbook =
         kind === "daily"
           ? await reportApi.dailyAttendance(date)
-          : await reportApi.monthEndAttendance(reportMonth)
+          : await reportApi.monthlyRegister(reportMonth, reportCourse)
       const filename =
         kind === "daily"
           ? `CSC_Daily_Attendance_${date}.xlsx`
-          : `CSC_Monthly_Attendance_${reportMonth}.xlsx`
+          : `CSC_Monthly_Attendance_Register_${reportMonth}.xlsx`
       const objectUrl = URL.createObjectURL(workbook)
       const link = document.createElement("a")
       link.href = objectUrl
@@ -947,14 +1037,30 @@ function AttendanceManagement() {
               aria-label="Month for attendance Excel report"
             />
           </label>
+          <label className="student-filter">
+            <span>Course</span>
+            <select
+              className="attendance-date"
+              value={reportCourse}
+              onChange={(event) => setReportCourse(event.target.value)}
+              aria-label="Course for monthly attendance register"
+            >
+              <option value="">All courses</option>
+              {reportCourses.map((course) => (
+                <option key={course} value={course}>
+                  {course}
+                </option>
+              ))}
+            </select>
+          </label>
           <Button
             variant="secondary"
-            onClick={() => void downloadReport("month-end")}
+            onClick={() => void downloadReport("register")}
             disabled={!reportMonth || exportingReport !== null}
           >
-            {exportingReport === "month-end"
-              ? "Preparing monthly Excel..."
-              : "Download Monthly Excel"}
+            {exportingReport === "register"
+              ? "Preparing attendance register..."
+              : "Monthly Attendance Excel"}
           </Button>
           <Button
             variant="secondary"
@@ -974,6 +1080,21 @@ function AttendanceManagement() {
           {reportError}
         </p>
       )}
+
+      <p className="monthly-register-preview" role="status">
+        Register preview: {reportMonth || "Select a month"} ·{" "}
+        {reportDaysInMonth} calendar days ·{" "}
+        {reportCourse || "All courses"}
+      </p>
+      {!monthlySummaryLoading &&
+        !monthlySummaryError &&
+        monthlyRegisterPresentDays === 0 && (
+          <p className="monthly-register-empty" role="status">
+            No attendance records are available for {reportMonth}
+            {reportCourse ? ` in ${reportCourse}` : ""}. The register can still
+            be downloaded with the student roster and applicable-date layout.
+          </p>
+        )}
 
       {error && (
         <p className="management-error" role="alert">
@@ -1443,9 +1564,12 @@ function SecondCheckInRequestsManagement() {
   const [isLoading, setIsLoading] = useState(true)
   const [processingId, setProcessingId] = useState<number | null>(null)
   const [error, setError] = useState("")
+  const isRefreshingRequests = useRef(false)
 
-  const refreshRequests = useCallback(async () => {
-    setIsLoading(true)
+  const refreshRequests = useCallback(async (showLoading = true) => {
+    if (isRefreshingRequests.current) return
+    isRefreshingRequests.current = true
+    if (showLoading) setIsLoading(true)
     try {
       const result = await attendanceApi.secondCheckInRequests()
       setRequests(result.requests)
@@ -1457,12 +1581,17 @@ function SecondCheckInRequestsManagement() {
           : "Unable to load second login requests.",
       )
     } finally {
-      setIsLoading(false)
+      isRefreshingRequests.current = false
+      if (showLoading) setIsLoading(false)
     }
   }, [])
 
   useEffect(() => {
     void refreshRequests()
+    const interval = window.setInterval(() => {
+      void refreshRequests(false)
+    }, 5000)
+    return () => window.clearInterval(interval)
   }, [refreshRequests])
 
   const processRequest = async (
@@ -2148,7 +2277,7 @@ function AdminDashboard({
             </picture>
           </div>
           <div>
-            <strong>Admin Kumar</strong>
+            <strong>CSC</strong>
             <span>Administrator</span>
           </div>
           <button className="sidebar-signout" onClick={() => void logout()}>Sign out</button>

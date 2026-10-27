@@ -59,6 +59,17 @@ const MONTH_END_HEADERS = [
   "Leave Duration",
 ]
 
+const REGISTER_DATA_HEADERS = [
+  "Register No.",
+  "Student Name",
+  "Course",
+  "Date",
+  "Present",
+  "Absent",
+  "Leave",
+  "Total",
+]
+
 function dateString(value) {
   if (value instanceof Date) return value.toISOString().slice(0, 10)
   return String(value).slice(0, 10)
@@ -375,9 +386,133 @@ export function buildMonthlyReportData({
 
   return {
     month,
+    today,
+    workingDays: [...workWeek],
+    students: sortedStudents,
     dailyRows,
     summaryRows,
     hasAttendance: dailyRows.length > 0,
+  }
+}
+
+export function mergeApprovedSecondCheckins(attendance, secondCheckins) {
+  const approvedSessions = secondCheckins
+    .filter((session) =>
+      ["approved", "completed"].includes(session.approval_status),
+    )
+    .map((session) => ({
+      student_id: session.student_id,
+      register_number: session.register_number,
+      name: session.name,
+      course: session.course,
+      attendance_date: session.attendance_date,
+      entry_time: session.entry_time,
+      exit_time: session.exit_time,
+      status: session.exit_time ? "completed" : "present",
+    }))
+  return [...attendance, ...approvedSessions]
+}
+
+export function buildMonthlyAttendanceRegister(report) {
+  const { startDate, endDate } = validateReportMonth(report.month)
+  const dayCount = Number(endDate.slice(-2))
+  const workWeek = new Set(report.workingDays ?? [])
+  const statusByStudentDate = new Map()
+
+  for (const row of report.summaryRows) {
+    statusByStudentDate.set(
+      `${row.registerNumber}:${row.date}`,
+      row.status,
+    )
+  }
+
+  const students = report.students ?? [
+    ...new Map(
+      report.summaryRows.map((row) => [
+        row.registerNumber,
+        {
+          register_number: row.registerNumber,
+          name: row.studentName,
+          course: row.course,
+        },
+      ]),
+    ).values(),
+  ]
+  const roster = [...students].sort((a, b) =>
+    String(a.register_number).localeCompare(String(b.register_number)),
+  )
+  const dailyRows = []
+  const summarizedStudents = roster.map((student) => {
+    const marks = []
+    const registerNumber = student.register_number
+    for (let day = 1; day <= dayCount; day += 1) {
+      const date = `${report.month}-${String(day).padStart(2, "0")}`
+      const status = statusByStudentDate.get(`${registerNumber}:${date}`)
+      const weekday = new Date(`${date}T00:00:00Z`).getUTCDay()
+      const mark =
+        date > report.today
+          ? ""
+          : status === "PRESENT"
+            ? "P"
+            : status === "ABSENT" && date !== report.today
+              ? "A"
+              : status === "LEAVE" && workWeek.has(weekday)
+                ? "L"
+                : ""
+      marks.push(mark)
+      if (mark) {
+        dailyRows.push({
+          registerNumber,
+          studentName: student.name,
+          course: student.course ?? "",
+          date,
+          present: mark === "P" ? 1 : 0,
+          absent: mark === "A" ? 1 : 0,
+          leave: mark === "L" ? 1 : 0,
+          total: 1,
+        })
+      }
+    }
+
+    const presentDays = marks.filter((mark) => mark === "P").length
+    const absentDays = marks.filter((mark) => mark === "A").length
+    const leaveDays = marks.filter((mark) => mark === "L").length
+    const totalWorkingDays = presentDays + absentDays
+    const presentPercentage =
+      totalWorkingDays > 0 ? presentDays / totalWorkingDays : 0
+    const absentPercentage =
+      totalWorkingDays > 0 ? absentDays / totalWorkingDays : 0
+    return {
+      ...student,
+      marks,
+      presentDays,
+      absentDays,
+      leaveDays,
+      totalWorkingDays,
+      presentPercentage,
+      absentPercentage,
+      attendancePercentage: presentPercentage,
+    }
+  })
+
+  const courseNames = [
+    ...new Set(
+      summarizedStudents
+        .map((student) => String(student.course ?? "").trim())
+        .filter(Boolean),
+    ),
+  ].sort((a, b) => a.localeCompare(b))
+
+  return {
+    month: report.month,
+    startDate,
+    endDate,
+    dayCount,
+    students: summarizedStudents,
+    dailyRows,
+    courses: courseNames,
+    courseFilter: report.courseFilter ?? null,
+    hasAttendance: dailyRows.some((row) => row.present > 0),
   }
 }
 
@@ -398,6 +533,7 @@ function formatDuration(startTime, endTime) {
 
 function xmlEscape(value) {
   return String(value)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -449,6 +585,61 @@ function worksheetXml({ headers, rows, widths, dateColumns }) {
   const lastColumn = columnName(headers.length - 1)
 
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="18"/><cols>${columns}</cols><sheetData>${sheetRows}</sheetData><autoFilter ref="A1:${lastColumn}${Math.max(allRows.length, 1)}"/><pageMargins left="0.25" right="0.25" top="0.5" bottom="0.5" header="0.2" footer="0.2"/></worksheet>`
+}
+
+function registerCellXml(value, rowNumber, columnIndex, styleId = 0) {
+  const reference = `${columnName(columnIndex)}${rowNumber}`
+  const style = styleId ? ` s="${styleId}"` : ""
+  if (value && typeof value === "object" && "formula" in value) {
+    return `<c r="${reference}"${style}><f>${value.formula}</f><v>${value.cached}</v></c>`
+  }
+  if (value === null || value === undefined || value === "") {
+    return `<c r="${reference}"${style}/>`
+  }
+  if (typeof value === "number") {
+    return `<c r="${reference}"${style}><v>${value}</v></c>`
+  }
+  return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${xmlEscape(value)}</t></is></c>`
+}
+
+function registerWorksheetXml({
+  rows,
+  widths,
+  freezeColumns,
+  freezeRows,
+  filterHeaderRow,
+  merges = [],
+  landscape = true,
+}) {
+  const sheetRows = rows
+    .map(({ cells, height }, rowIndex) => {
+      const rowNumber = rowIndex + 1
+      const rowHeight = height ? ` ht="${height}" customHeight="1"` : ""
+      const cellsXml = cells
+        .map(({ value, style = 0 }, columnIndex) =>
+          registerCellXml(value, rowNumber, columnIndex, style),
+        )
+        .join("")
+      return `<row r="${rowNumber}"${rowHeight}>${cellsXml}</row>`
+    })
+    .join("")
+  const columns = widths
+    .map(
+      (width, index) =>
+        `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`,
+    )
+    .join("")
+  const lastColumn = columnName(widths.length - 1)
+  const lastRow = Math.max(rows.length, filterHeaderRow)
+  const mergeXml = merges.length
+    ? `<mergeCells count="${merges.length}">${merges.map((range) => `<mergeCell ref="${range}"/>`).join("")}</mergeCells>`
+    : ""
+  const freezePane =
+    freezeColumns || freezeRows
+      ? `<pane${freezeColumns ? ` xSplit="${freezeColumns}"` : ""}${freezeRows ? ` ySplit="${freezeRows}"` : ""} topLeftCell="${columnName(freezeColumns)}${freezeRows + 1}" activePane="bottomRight" state="frozen"/><selection pane="bottomRight" activeCell="${columnName(freezeColumns)}${freezeRows + 1}" sqref="${columnName(freezeColumns)}${freezeRows + 1}"/>`
+      : ""
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1" autoPageBreaks="0"/></sheetPr><sheetViews><sheetView workbookViewId="0">${freezePane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight="19"/><cols>${columns}</cols><sheetData>${sheetRows}</sheetData><autoFilter ref="A${filterHeaderRow}:${lastColumn}${lastRow}"/>${mergeXml}<pageMargins left="0.25" right="0.25" top="0.4" bottom="0.4" header="0.2" footer="0.2"/><pageSetup paperSize="9" orientation="${landscape ? "landscape" : "portrait"}" fitToWidth="1" fitToHeight="0"/></worksheet>`
 }
 
 const CRC_TABLE = (() => {
@@ -527,6 +718,264 @@ function zipFiles(files) {
   end.writeUInt32LE(offset, 16)
   end.writeUInt16LE(0, 20)
   return Buffer.concat([...localParts, centralDirectory, end])
+}
+
+export function createMonthlyAttendanceRegisterWorkbook(report) {
+  const register = buildMonthlyAttendanceRegister(report)
+  const headerRow = [
+    "Register Number",
+    "Student Name",
+    ...Array.from({ length: register.dayCount }, (_, index) =>
+      String(index + 1),
+    ),
+    "PRESENT DAYS",
+    "ABSENT DAYS",
+    "LEAVE DAYS",
+    "APPLICABLE WORKING DAYS",
+    "PRESENT %",
+    "ABSENT %",
+    "ATTENDANCE %",
+  ]
+  const dayColumnStart = 2
+  const presentColumn = dayColumnStart + register.dayCount
+  const absentColumn = presentColumn + 1
+  const workingDaysColumn = presentColumn + 3
+  const attendancePercentColumn = presentColumn + 6
+  const lastDayColumnName = columnName(dayColumnStart + register.dayCount - 1)
+  const monthName = new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    timeZone: "UTC",
+  }).format(new Date(`${register.month}-01T00:00:00Z`))
+  const classTimings = [
+    ...new Set(
+      register.students
+        .map((student) => String(student.class_timing ?? "").trim())
+        .filter(Boolean),
+    ),
+  ].sort((a, b) => a.localeCompare(b))
+  const summaryStart = columnName(presentColumn)
+  const summaryEnd = columnName(attendancePercentColumn)
+  const dailyEnd = columnName(dayColumnStart + register.dayCount - 1)
+  const groupHeader = Array.from({ length: headerRow.length }, () => ({
+    value: "",
+    style: 3,
+  }))
+  groupHeader[0] = { value: "STUDENT INFORMATION", style: 3 }
+  groupHeader[dayColumnStart] = { value: "DAILY ATTENDANCE", style: 3 }
+  groupHeader[presentColumn] = { value: "STUDENT TOTALS", style: 3 }
+  const gridRows = [
+    {
+      cells: [
+        {
+          value: "CSC COMPUTER SOFTWARE COLLEGE - MONTHLY ATTENDANCE REGISTER",
+          style: 1,
+        },
+      ],
+      height: 27,
+    },
+    {
+      cells: [
+        { value: "Subject / Course", style: 2 },
+        {
+          value: `${register.courseFilter || register.courses.join(", ") || "All courses"} | Group / Batch: Not configured`,
+          style: 12,
+        },
+      ],
+    },
+    {
+      cells: [
+        { value: "Time / Class Timing", style: 2 },
+        { value: classTimings.join(", ") || "Not configured", style: 12 },
+      ],
+    },
+    {
+      cells: [
+        { value: "Location", style: 2 },
+        { value: "Not configured", style: 12 },
+      ],
+    },
+    {
+      cells: [
+        { value: "Month / Year", style: 2 },
+        { value: `${monthName} ${register.month.slice(0, 4)}`, style: 12 },
+      ],
+    },
+    {
+      cells: [
+        { value: "Key", style: 2 },
+        {
+          value: "P = Present; A = Absent; L = Leave; blank = not applicable, pre-joining, future, or current unfinished date",
+          style: 12,
+        },
+      ],
+    },
+    {
+      cells: [
+        { value: "Partial closures", style: 2 },
+        {
+          value: "Existing daily-report rules apply; partial days are not fractional. Working days = Present + Absent; leave is excluded from percentages.",
+          style: 12,
+        },
+      ],
+    },
+    { cells: groupHeader, height: 22 },
+    {
+      cells: headerRow.map((value) => ({ value, style: 3 })),
+      height: 38,
+    },
+  ]
+
+  for (const [studentIndex, student] of register.students.entries()) {
+    const rowNumber = studentIndex + 10
+    const dateCells = student.marks.map((mark) => ({
+      value: mark,
+      style: mark === "P" ? 6 : mark === "A" ? 7 : mark === "L" ? 8 : 5,
+    }))
+    gridRows.push({
+      cells: [
+        { value: student.register_number, style: 4 },
+        { value: student.name, style: 4 },
+        ...dateCells,
+        {
+          value: {
+            formula: `COUNTIF(C${rowNumber}:${lastDayColumnName}${rowNumber},"P")`,
+            cached: student.presentDays,
+          },
+          style: 9,
+        },
+        {
+          value: {
+            formula: `COUNTIF(C${rowNumber}:${lastDayColumnName}${rowNumber},"A")`,
+            cached: student.absentDays,
+          },
+          style: 9,
+        },
+        {
+          value: {
+            formula: `COUNTIF(C${rowNumber}:${lastDayColumnName}${rowNumber},"L")`,
+            cached: student.leaveDays,
+          },
+          style: 9,
+        },
+        {
+          value: {
+            formula: `SUM(${columnName(presentColumn)}${rowNumber},${columnName(absentColumn)}${rowNumber})`,
+            cached: student.totalWorkingDays,
+          },
+          style: 9,
+        },
+        {
+          value: {
+            formula: `IF(${columnName(workingDaysColumn)}${rowNumber}=0,0,${columnName(presentColumn)}${rowNumber}/${columnName(workingDaysColumn)}${rowNumber})`,
+            cached: student.presentPercentage,
+          },
+          style: 10,
+        },
+        {
+          value: {
+            formula: `IF(${columnName(workingDaysColumn)}${rowNumber}=0,0,${columnName(absentColumn)}${rowNumber}/${columnName(workingDaysColumn)}${rowNumber})`,
+            cached: student.absentPercentage,
+          },
+          style: 10,
+        },
+        {
+          value: {
+            formula: `IF(${columnName(workingDaysColumn)}${rowNumber}=0,0,${columnName(presentColumn)}${rowNumber}/${columnName(workingDaysColumn)}${rowNumber})`,
+            cached: student.attendancePercentage,
+          },
+          style: 10,
+        },
+      ],
+    })
+  }
+
+  const dataRows = [
+    {
+      cells: REGISTER_DATA_HEADERS.map((value) => ({ value, style: 3 })),
+      height: 30,
+    },
+    ...register.dailyRows.map((row, index) => {
+      const rowNumber = index + 2
+      return {
+        cells: [
+          { value: row.registerNumber, style: 4 },
+          { value: row.studentName, style: 4 },
+          { value: row.course, style: 4 },
+          { value: dateToExcelSerial(row.date), style: 13 },
+          { value: row.present, style: 5 },
+          { value: row.absent, style: 5 },
+          { value: row.leave, style: 5 },
+          {
+            value: {
+              formula: `SUM(E${rowNumber}:G${rowNumber})`,
+              cached: row.total,
+            },
+            style: 9,
+          },
+        ],
+      }
+    }),
+  ]
+  const gridWidths = [
+    18,
+    30,
+    ...Array(register.dayCount).fill(3.3),
+    9,
+    9,
+    9,
+    15,
+    9,
+    9,
+    11,
+  ]
+  const gridWorksheet = registerWorksheetXml({
+    rows: gridRows,
+    widths: gridWidths,
+    freezeColumns: 2,
+    freezeRows: 9,
+    filterHeaderRow: 9,
+    merges: [
+      `A1:${summaryEnd}1`,
+      "A8:B8",
+      `C8:${dailyEnd}8`,
+      `${summaryStart}8:${summaryEnd}8`,
+    ],
+  })
+  const dataWorksheet = registerWorksheetXml({
+    rows: dataRows,
+    widths: [20, 30, 24, 14, 12, 12, 12, 12],
+    freezeColumns: 3,
+    freezeRows: 1,
+    filterHeaderRow: 1,
+  })
+  const workbookStyles =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><fonts count="4"><font><sz val="10"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="10"/><name val="Calibri"/></font><font><b/><color rgb="FF234333"/><sz val="15"/><name val="Calibri"/></font><font><b/><color rgb="FF234333"/><sz val="10"/><name val="Calibri"/></font></fonts><fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF315C46"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE5F2E8"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF9E6E3"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF3D6"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFD4DDD7"/></left><right style="thin"><color rgb="FFD4DDD7"/></right><top style="thin"><color rgb="FFD4DDD7"/></top><bottom style="thin"><color rgb="FFD4DDD7"/></bottom><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="14"><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="10" fontId="3" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`
+
+  return zipFiles([
+    [
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`,
+    ],
+    [
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>`,
+    ],
+    [
+      "docProps/core.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>CSC Monthly Attendance Register ${xmlEscape(register.month)}</dc:title><dc:creator>CSC Attendance System</dc:creator></cp:coreProperties>`,
+    ],
+    [
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets><sheet name="Monthly Attendance Register" sheetId="1" r:id="rId1"/><sheet name="Attendance Data" sheetId="2" r:id="rId2"/></sheets><definedNames><definedName name="_xlnm.Print_Titles" localSheetId="0">'Monthly Attendance Register'!$1:$9</definedName><definedName name="_xlnm.Print_Titles" localSheetId="1">'Attendance Data'!$1:$1</definedName></definedNames><calcPr calcId="191029" fullCalcOnLoad="1" forceFullCalc="1"/></workbook>`,
+    ],
+    [
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`,
+    ],
+    ["xl/styles.xml", workbookStyles],
+    ["xl/worksheets/sheet1.xml", gridWorksheet],
+    ["xl/worksheets/sheet2.xml", dataWorksheet],
+  ])
 }
 
 export function createMonthlyAttendanceWorkbook(report) {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { businessDate } from "./business-date.mjs";
 import { createApiServer } from "./index.mjs";
 
 const credentials = { username: "admin", password: "test-password-12345" };
@@ -53,6 +54,7 @@ before(async () => {
     body: credentials,
   });
   assert.equal(login.response.status, 200);
+  assert.match(login.response.headers.get("set-cookie"), /Max-Age=2592000/);
   adminCookie = login.response.headers.get("set-cookie").split(";")[0];
 });
 
@@ -162,4 +164,45 @@ test("students persist, duplicate register numbers are rejected, and inactive st
   assert.equal(listed.response.status, 200);
   assert.equal(listed.payload.students.length, 1);
   assert.equal(listed.payload.students[0].active, false);
+
+  const unauthorizedDelete = await api(
+    `/api/students/${created.payload.student.id}`,
+    { method: "DELETE" },
+  );
+  assert.equal(unauthorizedDelete.response.status, 401);
+
+  const month = businessDate().slice(0, 7);
+  const workbookResponse = await fetch(
+    `${baseUrl}/api/admin/reports/monthly-register.xlsx?month=${month}`,
+    { headers: { Cookie: adminCookie } },
+  );
+  assert.equal(workbookResponse.status, 200);
+  assert.match(
+    workbookResponse.headers.get("content-type"),
+    /spreadsheetml\.sheet/,
+  );
+  assert.deepEqual(
+    Buffer.from(await workbookResponse.arrayBuffer()).subarray(0, 2),
+    Buffer.from("PK"),
+  );
+
+  const deleted = await api(`/api/students/${created.payload.student.id}`, {
+    method: "DELETE",
+    cookie: adminCookie,
+  });
+  assert.equal(deleted.response.status, 200);
+  assert.equal(deleted.payload.deleted, true);
+
+  const deletedDb = new DatabaseSync(databasePath);
+  assert.equal(
+    deletedDb.prepare("SELECT COUNT(*) AS count FROM students WHERE id = ?")
+      .get(created.payload.student.id).count,
+    0,
+  );
+  assert.equal(
+    deletedDb.prepare("SELECT COUNT(*) AS count FROM attendance WHERE student_id = ?")
+      .get(created.payload.student.id).count,
+    0,
+  );
+  deletedDb.close();
 });

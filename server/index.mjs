@@ -4,8 +4,15 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { businessDate } from "./business-date.mjs";
+import {
+  buildMonthlyReportData,
+  createMonthlyAttendanceRegisterWorkbook,
+  validateReportMonth,
+} from "./monthly-excel-report.mjs";
 
-const sessionDurationMs = 8 * 60 * 60 * 1000;
+const sessionDurationMs = 30 * 24 * 60 * 60 * 1000;
+const sessionMaxAgeSeconds = 30 * 24 * 60 * 60;
 const maxRequestBytes = 1024 * 1024;
 
 function json(response, status, payload, headers = {}) {
@@ -160,7 +167,7 @@ export function createApiServer({
         sessions.set(token, Date.now() + sessionDurationMs);
         const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
         return json(response, 200, { authenticated: true }, {
-          "Set-Cookie": `csc_admin_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${secure}`,
+          "Set-Cookie": `csc_admin_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${sessionMaxAgeSeconds}${secure}`,
         });
       }
 
@@ -183,12 +190,59 @@ export function createApiServer({
 
       const studentCollection = url.pathname === "/api/students";
       const studentMatch = url.pathname.match(/^\/api\/students\/(\d+)$/);
+      if (
+        request.method === "GET" &&
+        url.pathname === "/api/admin/reports/monthly-register.xlsx"
+      ) {
+        if (!authenticated) return json(response, 401, { error: "Admin sign-in is required.", code: "UNAUTHORIZED" });
+        const { month, startDate, endDate } = validateReportMonth(url.searchParams.get("month") ?? "");
+        const students = database.prepare("SELECT * FROM students ORDER BY name COLLATE NOCASE, id").all();
+        const attendance = database.prepare(`
+          SELECT a.student_id, a.attendance_date, a.marked_at AS entry_time,
+            NULL AS exit_time, 'present' AS status, s.register_number,
+            s.name, '' AS course
+          FROM attendance a
+          JOIN students s ON s.id = a.student_id
+          WHERE a.attendance_date >= ? AND a.attendance_date <= ?
+        `).all(startDate, endDate);
+        const report = buildMonthlyReportData({
+          month,
+          today: businessDate(),
+          students,
+          attendance,
+          events: [],
+          approvedLeaves: [],
+          workingDays: [1, 2, 3, 4, 5],
+        });
+        const workbook = createMonthlyAttendanceRegisterWorkbook(report);
+        response.writeHead(200, {
+          "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "Content-Disposition": `attachment; filename="CSC_Monthly_Attendance_Register_${month}.xlsx"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        return response.end(workbook);
+      }
       if (studentCollection || studentMatch) {
         if (!authenticated) return json(response, 401, { error: "Admin sign-in is required.", code: "UNAUTHORIZED" });
 
         if (request.method === "GET" && studentCollection) {
           const rows = database.prepare("SELECT * FROM students ORDER BY name COLLATE NOCASE, id").all();
           return json(response, 200, { students: rows.map(publicStudent) });
+        }
+        if (request.method === "DELETE" && studentMatch) {
+          const id = Number(studentMatch[1]);
+          database.exec("BEGIN IMMEDIATE");
+          try {
+            database.prepare("DELETE FROM attendance WHERE student_id = ?").run(id);
+            const result = database.prepare("DELETE FROM students WHERE id = ?").run(id);
+            database.exec("COMMIT");
+            if (result.changes === 0) return json(response, 404, { error: "Student not found.", code: "STUDENT_NOT_FOUND" });
+            return json(response, 200, { deleted: true, studentId: id });
+          } catch (error) {
+            database.exec("ROLLBACK");
+            throw error;
+          }
         }
         if (request.method === "POST" && studentCollection) {
           const student = studentInput(await readJson(request));

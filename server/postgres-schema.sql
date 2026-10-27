@@ -108,9 +108,31 @@ CREATE TABLE IF NOT EXISTS second_checkin_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_second_checkin_requests_status
   ON second_checkin_requests(status, requested_at DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_one_pending_second_checkin_per_day
-  ON second_checkin_requests(student_id, attendance_date)
-  WHERE status = 'pending';
+DROP INDEX IF EXISTS idx_one_pending_second_checkin_per_day;
+
+CREATE TABLE IF NOT EXISTS student_login_attempts (
+  attempt_id UUID PRIMARY KEY,
+  student_id BIGINT NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
+  attendance_date DATE NOT NULL,
+  attendance_id BIGINT NOT NULL REFERENCES attendance(id) ON DELETE RESTRICT,
+  second_checkin_request_id BIGINT
+    REFERENCES second_checkin_requests(id) ON DELETE RESTRICT,
+  result_status TEXT NOT NULL
+    CHECK (result_status IN ('entry_recorded', 'already_checked_in', 'already_completed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE student_login_attempts
+  DROP CONSTRAINT IF EXISTS student_login_attempts_result_status_check;
+ALTER TABLE student_login_attempts
+  ADD CONSTRAINT student_login_attempts_result_status_check
+  CHECK (result_status IN (
+    'entry_recorded',
+    'already_checked_in',
+    'already_completed',
+    'checked_out'
+  ));
+CREATE INDEX IF NOT EXISTS idx_student_login_attempts_student_date
+  ON student_login_attempts(student_id, attendance_date DESC);
 
 CREATE TABLE IF NOT EXISTS attendance_second_checkins (
   id BIGSERIAL PRIMARY KEY,
@@ -122,9 +144,13 @@ CREATE TABLE IF NOT EXISTS attendance_second_checkins (
   entry_time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   exit_time TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (student_id, attendance_date),
   CHECK (exit_time IS NULL OR exit_time >= entry_time)
 );
+ALTER TABLE attendance_second_checkins
+  DROP CONSTRAINT IF EXISTS attendance_second_checkins_student_id_attendance_date_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_second_checkin_per_day
+  ON attendance_second_checkins(student_id, attendance_date)
+  WHERE exit_time IS NULL;
 CREATE INDEX IF NOT EXISTS idx_attendance_second_checkins_student_date
   ON attendance_second_checkins(student_id, attendance_date DESC);
 
@@ -141,12 +167,17 @@ CREATE TABLE IF NOT EXISTS student_sessions (
   student_id BIGINT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
   attendance_id BIGINT NOT NULL REFERENCES attendance(id) ON DELETE RESTRICT,
   second_checkin_id BIGINT REFERENCES attendance_second_checkins(id) ON DELETE RESTRICT,
+  second_checkin_request_id BIGINT
+    REFERENCES second_checkin_requests(id) ON DELETE RESTRICT,
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE student_sessions
   ADD COLUMN IF NOT EXISTS second_checkin_id BIGINT
   REFERENCES attendance_second_checkins(id) ON DELETE RESTRICT;
+ALTER TABLE student_sessions
+  ADD COLUMN IF NOT EXISTS second_checkin_request_id BIGINT
+  REFERENCES second_checkin_requests(id) ON DELETE RESTRICT;
 CREATE INDEX IF NOT EXISTS idx_student_sessions_expiry ON student_sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_student_sessions_attendance ON student_sessions(attendance_id);
 CREATE INDEX IF NOT EXISTS idx_student_sessions_second_checkin
@@ -256,3 +287,5 @@ INSERT INTO schema_migrations(version) VALUES (2) ON CONFLICT (version) DO NOTHI
 INSERT INTO schema_migrations(version) VALUES (3) ON CONFLICT (version) DO NOTHING;
 INSERT INTO schema_migrations(version) VALUES (4) ON CONFLICT (version) DO NOTHING;
 INSERT INTO schema_migrations(version) VALUES (5) ON CONFLICT (version) DO NOTHING;
+INSERT INTO schema_migrations(version) VALUES (6) ON CONFLICT (version) DO NOTHING;
+INSERT INTO schema_migrations(version) VALUES (7) ON CONFLICT (version) DO NOTHING;

@@ -21,8 +21,10 @@ import { calculateMonthlySummaries } from "./monthly-summary.mjs"
 import {
   buildMonthlyReportData,
   createDailyAttendanceWorkbook,
+  createMonthlyAttendanceRegisterWorkbook,
   createMonthlyAttendanceWorkbook,
   createMonthEndAttendanceWorkbook,
+  mergeApprovedSecondCheckins,
   validateReportDate,
   validateReportMonth,
 } from "./monthly-excel-report.mjs"
@@ -37,7 +39,8 @@ const { Pool } = pg
 // PostgreSQL DATE values are calendar dates, not instants; preserve their ISO date strings.
 pg.types.setTypeParser(1082, (value) => value)
 
-const SESSION_HOURS = 8
+const ADMIN_SESSION_DAYS = 30
+const ADMIN_SESSION_MAX_AGE = ADMIN_SESSION_DAYS * 24 * 60 * 60
 
 const STUDENT_SESSION_HOURS = 12
 
@@ -254,14 +257,33 @@ function publicCalendarEvent(row) {
 
 function validateCalendarEvent(body) {
   const eventType = requiredString(body, "eventType", "Event type", 40)
-  if (!["public_holiday", "csc_closed", "emergency_leave", "event", "other"].includes(eventType)) {
+  if (
+    ![
+      "public_holiday",
+      "csc_closed",
+      "emergency_leave",
+      "event",
+      "other",
+    ].includes(eventType)
+  ) {
     throw httpError(400, "VALIDATION_ERROR", "Choose a valid event type.")
   }
-  if (typeof body.fullDay !== "boolean" || typeof body.affectsAttendance !== "boolean") {
-    throw httpError(400, "VALIDATION_ERROR", "Choose the event duration and attendance impact.")
+  if (
+    typeof body.fullDay !== "boolean" ||
+    typeof body.affectsAttendance !== "boolean"
+  ) {
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "Choose the event duration and attendance impact.",
+    )
   }
   if (!body.fullDay && body.affectsAttendance) {
-    throw httpError(400, "VALIDATION_ERROR", "Partial-day events cannot exclude an entire day from attendance.")
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "Partial-day events cannot exclude an entire day from attendance.",
+    )
   }
   const event = {
     title: requiredString(body, "title", "Title", 200),
@@ -270,16 +292,32 @@ function validateCalendarEvent(body) {
     startDate: parseDate(body.startDate, "Start date"),
     endDate: parseDate(body.endDate, "End date"),
     fullDay: body.fullDay,
-    startTime: body.fullDay ? null : requiredString(body, "startTime", "Start time", 5),
-    endTime: body.fullDay ? null : requiredString(body, "endTime", "End time", 5),
+    startTime: body.fullDay
+      ? null
+      : requiredString(body, "startTime", "Start time", 5),
+    endTime: body.fullDay
+      ? null
+      : requiredString(body, "endTime", "End time", 5),
     affectsAttendance: body.affectsAttendance,
   }
   if (event.endDate < event.startDate)
-    throw httpError(400, "VALIDATION_ERROR", "End date must not be before start date.")
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "End date must not be before start date.",
+    )
   if (!event.fullDay) {
     const validTime = (value) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value)
-    if (!validTime(event.startTime) || !validTime(event.endTime) || event.endTime <= event.startTime)
-      throw httpError(400, "VALIDATION_ERROR", "Provide a valid partial-day time range.")
+    if (
+      !validTime(event.startTime) ||
+      !validTime(event.endTime) ||
+      event.endTime <= event.startTime
+    )
+      throw httpError(
+        400,
+        "VALIDATION_ERROR",
+        "Provide a valid partial-day time range.",
+      )
   }
   return event
 }
@@ -973,23 +1011,45 @@ function startCloudinaryCleanupWorker(pool) {
   return timer
 }
 
-async function loadMonthlyAttendanceReport(pool, month) {
+async function loadMonthlyAttendanceReport(
+  pool,
+  month,
+  course = null,
+  includeApprovedSecondCheckins = false,
+) {
   const { startDate, endDate } = validateReportMonth(month)
   const today = businessDate()
   let results
   try {
     results = await Promise.all([
       pool.query(
-        `SELECT id,register_number,name,course,active,created_at
-         FROM students`,
+        `SELECT id,register_number,name,course,class_timing,active,created_at
+         FROM students
+         WHERE ($1::text IS NULL OR course=$1)`,
+        [course],
       ),
       pool.query(
         `SELECT a.student_id,s.register_number,s.name,s.course,
                 a.attendance_date,a.entry_time,a.exit_time,a.status
          FROM attendance a JOIN students s ON s.id=a.student_id
-         WHERE a.attendance_date >= $1::date AND a.attendance_date <= $2::date`,
-        [startDate, endDate],
+         WHERE a.attendance_date >= $1::date AND a.attendance_date <= $2::date
+           AND ($3::text IS NULL OR s.course=$3)`,
+        [startDate, endDate, course],
       ),
+      includeApprovedSecondCheckins
+        ? pool.query(
+            `SELECT sc.student_id,s.register_number,s.name,s.course,
+                sc.attendance_date,sc.entry_time,sc.exit_time,
+                request.status AS approval_status
+         FROM attendance_second_checkins sc
+         JOIN second_checkin_requests request ON request.id=sc.request_id
+         JOIN students s ON s.id=sc.student_id
+         WHERE sc.attendance_date >= $1::date AND sc.attendance_date <= $2::date
+           AND request.status='completed'
+           AND ($3::text IS NULL OR s.course=$3)`,
+            [startDate, endDate, course],
+          )
+        : Promise.resolve({ rows: [] }),
       pool.query(
         `SELECT start_date,end_date,full_day,start_time,end_time,
                 affects_attendance,leave_scope,description,title
@@ -1000,10 +1060,15 @@ async function loadMonthlyAttendanceReport(pool, month) {
       pool.query(
         `SELECT student_id,leave_date
          FROM approved_student_leaves
-         WHERE leave_date >= $1::date AND leave_date <= $2::date`,
-        [startDate, endDate],
+         WHERE leave_date >= $1::date AND leave_date <= $2::date
+           AND ($3::text IS NULL OR student_id IN (
+             SELECT id FROM students WHERE course=$3
+           ))`,
+        [startDate, endDate, course],
       ),
-      pool.query("SELECT working_days FROM attendance_calendar_settings WHERE id=1"),
+      pool.query(
+        "SELECT working_days FROM attendance_calendar_settings WHERE id=1",
+      ),
     ])
   } catch (error) {
     if (isTransientDatabaseError(error)) {
@@ -1022,20 +1087,27 @@ async function loadMonthlyAttendanceReport(pool, month) {
   const [
     studentsResult,
     attendanceResult,
+    secondCheckinsResult,
     eventsResult,
     leavesResult,
     settingsResult,
   ] = results
 
-  return buildMonthlyReportData({
+  const report = buildMonthlyReportData({
     month,
     today,
     students: studentsResult.rows,
-    attendance: attendanceResult.rows,
+    attendance: includeApprovedSecondCheckins
+      ? mergeApprovedSecondCheckins(
+          attendanceResult.rows,
+          secondCheckinsResult.rows,
+        )
+      : attendanceResult.rows,
     events: eventsResult.rows,
     approvedLeaves: leavesResult.rows,
     workingDays: settingsResult.rows[0]?.working_days ?? [1, 2, 3, 4, 5],
   })
+  return { ...report, courseFilter: course }
 }
 
 function studentSessionCookie(sessionToken) {
@@ -1048,19 +1120,22 @@ async function createStudentSession(
   studentId,
   attendanceId,
   secondCheckinId = null,
+  secondCheckinRequestId = null,
 ) {
   const sessionToken = randomBytes(32).toString("base64url")
 
   await client.query("DELETE FROM student_sessions WHERE expires_at<=NOW()")
   await client.query(
     `INSERT INTO student_sessions(
-       token_hash,student_id,attendance_id,second_checkin_id,expires_at
-     ) VALUES($1,$2,$3,$4,NOW()+($5 * INTERVAL '1 hour'))`,
+       token_hash,student_id,attendance_id,second_checkin_id,
+       second_checkin_request_id,expires_at
+     ) VALUES($1,$2,$3,$4,$5,NOW()+($6 * INTERVAL '1 hour'))`,
     [
       hash(sessionToken),
       studentId,
       attendanceId,
       secondCheckinId,
+      secondCheckinRequestId,
       STUDENT_SESSION_HOURS,
     ],
   )
@@ -1198,15 +1273,15 @@ export function createPostgresApiServer({
         const sessionToken = randomBytes(32).toString("base64url")
 
         await pool.query(
-          "INSERT INTO admin_sessions(token_hash,admin_id,expires_at) VALUES($1,$2,NOW()+INTERVAL '8 hours')",
+          "INSERT INTO admin_sessions(token_hash,admin_id,expires_at) VALUES($1,$2,NOW()+($3 * INTERVAL '1 day'))",
 
-          [hash(sessionToken), result.rows[0].id],
+          [hash(sessionToken), result.rows[0].id, ADMIN_SESSION_DAYS],
         )
 
         const secure = process.env.NODE_ENV === "production" ? "; Secure" : ""
 
         return send(res, 200, { authenticated: true }, {
-          "Set-Cookie": `csc_admin_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${secure}`,
+          "Set-Cookie": `csc_admin_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ADMIN_SESSION_MAX_AGE}${secure}`,
         })
       }
 
@@ -1250,19 +1325,32 @@ export function createPostgresApiServer({
                   CASE WHEN ss.second_checkin_id IS NOT NULL
                     THEN CASE WHEN sc.exit_time IS NULL THEN 'present' ELSE 'completed' END
                     ELSE a.status END AS status,
+                  second_request.id AS second_checkin_request_id,
                   second_request.status AS second_checkin_status,
-                  second_request.requested_at AS second_checkin_requested_at
+                  second_request.requested_at AS second_checkin_requested_at,
+                  (
+                    ss.second_checkin_request_id IS NULL
+                    AND ss.second_checkin_id IS NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM second_checkin_requests legacy_request
+                      WHERE legacy_request.student_id=ss.student_id
+                        AND legacy_request.attendance_date=$2::date
+                        AND legacy_request.original_attendance_id=ss.attendance_id
+                        AND legacy_request.status IN ('pending','approved')
+                    )
+                  ) AS has_unlinked_legacy_approval
            FROM student_sessions ss
            JOIN students s ON s.id=ss.student_id
            JOIN attendance a ON a.id=ss.attendance_id
            LEFT JOIN attendance_second_checkins sc
              ON sc.id=ss.second_checkin_id AND sc.student_id=ss.student_id
            LEFT JOIN LATERAL (
-             SELECT status,requested_at
+             SELECT id,status,requested_at
              FROM second_checkin_requests
              WHERE student_id=ss.student_id
                AND attendance_date=$2::date
-             ORDER BY id DESC
+               AND id=ss.second_checkin_request_id
              LIMIT 1
            ) second_request ON TRUE
            WHERE ss.token_hash=$1 AND ss.expires_at>NOW()
@@ -1277,6 +1365,14 @@ export function createPostgresApiServer({
           })
         }
 
+        if (result.rows[0].has_unlinked_legacy_approval) {
+          return send(res, 409, {
+            error:
+              "This approval belongs to an older session and cannot be safely matched. Return to Student Login and submit your register number again to create a fresh approval request. The older request will not be reused.",
+            code: "LEGACY_APPROVAL_SESSION_UNLINKED",
+          })
+        }
+
         return send(res, 200, {
           attendance: {
             id: Number(result.rows[0].id),
@@ -1286,6 +1382,7 @@ export function createPostgresApiServer({
           },
           secondCheckInRequest: result.rows[0].second_checkin_status
             ? {
+                id: Number(result.rows[0].second_checkin_request_id),
                 status: result.rows[0].second_checkin_status,
                 requestedAt: result.rows[0].second_checkin_requested_at,
               }
@@ -1321,39 +1418,50 @@ export function createPostgresApiServer({
       ) {
         const month = url.searchParams.get("month") ?? ""
         if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
-          throw httpError(400, "VALIDATION_ERROR", "Month must use YYYY-MM format.")
+          throw httpError(
+            400,
+            "VALIDATION_ERROR",
+            "Month must use YYYY-MM format.",
+          )
 
         const monthStart = `${month}-01`
         const monthEnd = new Date(
           Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0),
-        ).toISOString().slice(0, 10)
+        )
+          .toISOString()
+          .slice(0, 10)
         const today = businessDate()
         const dueThrough = today < monthEnd ? today : monthEnd
-        const [studentsResult, attendanceResult, closuresResult, leavesResult, calendarSettingsResult] =
-          await Promise.all([
-            pool.query("SELECT id,created_at,active FROM students"),
-            pool.query(
-              `SELECT student_id,attendance_date
+        const [
+          studentsResult,
+          attendanceResult,
+          closuresResult,
+          leavesResult,
+          calendarSettingsResult,
+        ] = await Promise.all([
+          pool.query("SELECT id,created_at,active FROM students"),
+          pool.query(
+            `SELECT student_id,attendance_date
                FROM attendance
                WHERE attendance_date >= $1::date AND attendance_date <= $2::date
                GROUP BY student_id,attendance_date`,
-              [monthStart, monthEnd],
-            ),
-            pool.query(
-              `SELECT start_date,end_date FROM calendar_events
+            [monthStart, monthEnd],
+          ),
+          pool.query(
+            `SELECT start_date,end_date FROM calendar_events
                WHERE full_day=TRUE AND affects_attendance=TRUE
                  AND start_date <= $2::date AND end_date >= $1::date`,
-              [monthStart, dueThrough],
-            ),
-            pool.query(
-              `SELECT student_id,leave_date FROM approved_student_leaves
+            [monthStart, dueThrough],
+          ),
+          pool.query(
+            `SELECT student_id,leave_date FROM approved_student_leaves
                WHERE leave_date >= $1::date AND leave_date <= $2::date`,
-              [monthStart, dueThrough],
-            ),
-            pool.query(
-              "SELECT working_days FROM attendance_calendar_settings WHERE id=1",
-            ),
-          ])
+            [monthStart, dueThrough],
+          ),
+          pool.query(
+            "SELECT working_days FROM attendance_calendar_settings WHERE id=1",
+          ),
+        ])
         const summaries = calculateMonthlySummaries({
           month,
           today,
@@ -1361,8 +1469,9 @@ export function createPostgresApiServer({
           attendance: attendanceResult.rows,
           events: closuresResult.rows,
           approvedLeaves: leavesResult.rows,
-          workingDays:
-            calendarSettingsResult.rows[0]?.working_days ?? [1, 2, 3, 4, 5],
+          workingDays: calendarSettingsResult.rows[0]?.working_days ?? [
+            1, 2, 3, 4, 5,
+          ],
         })
         return send(res, 200, { summaries })
       }
@@ -1477,15 +1586,46 @@ export function createPostgresApiServer({
 
       if (
         req.method === "GET" &&
+        url.pathname === "/api/admin/reports/monthly-register.xlsx"
+      ) {
+        const { month } = validateReportMonth(
+          url.searchParams.get("month") ?? "",
+        )
+        const course = url.searchParams.get("course")?.trim() || null
+        const report = await loadMonthlyAttendanceReport(
+          pool,
+          month,
+          course,
+          true,
+        )
+        const workbook = createMonthlyAttendanceRegisterWorkbook(report)
+        res.writeHead(200, {
+          "Content-Type":
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "Content-Disposition": `attachment; filename="CSC_Monthly_Attendance_Register_${month}.xlsx"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        })
+        return res.end(workbook)
+      }
+
+      if (
+        req.method === "GET" &&
         url.pathname === "/api/admin/calendar-events"
       ) {
         const month = url.searchParams.get("month") ?? ""
         if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
-          throw httpError(400, "VALIDATION_ERROR", "Month must use YYYY-MM format.")
+          throw httpError(
+            400,
+            "VALIDATION_ERROR",
+            "Month must use YYYY-MM format.",
+          )
         const start = `${month}-01`
         const end = new Date(
           Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0),
-        ).toISOString().slice(0, 10)
+        )
+          .toISOString()
+          .slice(0, 10)
         const result = await pool.query(
           `SELECT * FROM calendar_events
            WHERE start_date <= $2::date AND end_date >= $1::date
@@ -1498,11 +1638,17 @@ export function createPostgresApiServer({
       if (url.pathname === "/api/admin/leaves" && req.method === "GET") {
         const month = url.searchParams.get("month") ?? ""
         if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
-          throw httpError(400, "VALIDATION_ERROR", "Month must use YYYY-MM format.")
+          throw httpError(
+            400,
+            "VALIDATION_ERROR",
+            "Month must use YYYY-MM format.",
+          )
         const start = `${month}-01`
         const end = new Date(
           Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0),
-        ).toISOString().slice(0, 10)
+        )
+          .toISOString()
+          .slice(0, 10)
         const result = await pool.query(
           `SELECT e.*,a.username AS created_by_username
            FROM calendar_events e LEFT JOIN admins a ON a.id=e.created_by
@@ -1538,22 +1684,36 @@ export function createPostgresApiServer({
         return send(res, 200, { deleted: true })
       }
 
-      if (url.pathname === "/api/admin/calendar-settings" && req.method === "GET") {
+      if (
+        url.pathname === "/api/admin/calendar-settings" &&
+        req.method === "GET"
+      ) {
         const result = await pool.query(
           "SELECT working_days FROM attendance_calendar_settings WHERE id=1",
         )
-        return send(res, 200, { workingDays: result.rows[0]?.working_days ?? [1, 2, 3, 4, 5] })
+        return send(res, 200, {
+          workingDays: result.rows[0]?.working_days ?? [1, 2, 3, 4, 5],
+        })
       }
-      if (url.pathname === "/api/admin/calendar-settings" && req.method === "PUT") {
+      if (
+        url.pathname === "/api/admin/calendar-settings" &&
+        req.method === "PUT"
+      ) {
         const body = await bodyJson(req)
         if (
           !Array.isArray(body.workingDays) ||
           body.workingDays.length < 1 ||
           body.workingDays.length > 7 ||
-          body.workingDays.some((day) => !Number.isInteger(day) || day < 0 || day > 6) ||
+          body.workingDays.some(
+            (day) => !Number.isInteger(day) || day < 0 || day > 6,
+          ) ||
           new Set(body.workingDays).size !== body.workingDays.length
         ) {
-          throw httpError(400, "VALIDATION_ERROR", "Select one or more unique working weekdays.")
+          throw httpError(
+            400,
+            "VALIDATION_ERROR",
+            "Select one or more unique working weekdays.",
+          )
         }
         const result = await pool.query(
           `UPDATE attendance_calendar_settings
@@ -1621,11 +1781,17 @@ export function createPostgresApiServer({
       if (studentHistoryMatch && req.method === "GET") {
         const month = url.searchParams.get("month") ?? ""
         if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
-          throw httpError(400, "VALIDATION_ERROR", "Month must use YYYY-MM format.")
+          throw httpError(
+            400,
+            "VALIDATION_ERROR",
+            "Month must use YYYY-MM format.",
+          )
         const start = `${month}-01`
         const end = new Date(
           Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0),
-        ).toISOString().slice(0, 10)
+        )
+          .toISOString()
+          .slice(0, 10)
         const [attendanceResult, leavesResult] = await Promise.all([
           pool.query(
             `SELECT id,attendance_date,entry_time,exit_time,status
@@ -1651,7 +1817,9 @@ export function createPostgresApiServer({
             entryTime: row.entry_time,
             exitTime: row.exit_time,
             status: row.status,
-            approvedLeave: leaveDates.has(String(row.attendance_date).slice(0, 10)),
+            approvedLeave: leaveDates.has(
+              String(row.attendance_date).slice(0, 10),
+            ),
           })),
         })
       }
@@ -1692,7 +1860,13 @@ export function createPostgresApiServer({
 
           course: requiredString(body, "course", "Course", 200, true),
 
-          classTiming: requiredString(body, "classTiming", "Class Timing", 200, true),
+          classTiming: requiredString(
+            body,
+            "classTiming",
+            "Class Timing",
+            200,
+            true,
+          ),
         }
 
         if (typeof body.active !== "boolean")
@@ -1752,7 +1926,13 @@ export function createPostgresApiServer({
 
           course: requiredString(body, "course", "Course", 200, true),
 
-          classTiming: requiredString(body, "classTiming", "Class Timing", 200, true),
+          classTiming: requiredString(
+            body,
+            "classTiming",
+            "Class Timing",
+            200,
+            true,
+          ),
         }
 
         if (typeof body.active !== "boolean")
@@ -1797,6 +1977,70 @@ export function createPostgresApiServer({
             })
       }
 
+      if (studentMatch && req.method === "DELETE") {
+        const studentId = studentMatch[1]
+        const client = await pool.connect()
+        try {
+          await client.query("BEGIN")
+          const studentResult = await client.query(
+            "SELECT id FROM students WHERE id=$1 FOR UPDATE",
+            [studentId],
+          )
+          if (!studentResult.rowCount) {
+            await client.query("ROLLBACK")
+            return send(res, 404, {
+              error: "Student not found.",
+              code: "STUDENT_NOT_FOUND",
+            })
+          }
+
+          await client.query(
+            `DELETE FROM student_sessions WHERE student_id=$1`,
+            [studentId],
+          )
+          await client.query(
+            `DELETE FROM attendance_sync_outbox
+             WHERE attendance_id IN (SELECT id FROM attendance WHERE student_id=$1)`,
+            [studentId],
+          )
+          await client.query(
+            `DELETE FROM student_login_attempts WHERE student_id=$1`,
+            [studentId],
+          )
+          await client.query(
+            `DELETE FROM attendance_second_checkins WHERE student_id=$1`,
+            [studentId],
+          )
+          await client.query(
+            `DELETE FROM login_requests
+             WHERE attendance_id IN (SELECT id FROM attendance WHERE student_id=$1)`,
+            [studentId],
+          )
+          await client.query(
+            `DELETE FROM second_checkin_requests WHERE student_id=$1`,
+            [studentId],
+          )
+          await client.query(
+            `DELETE FROM approved_student_leaves WHERE student_id=$1`,
+            [studentId],
+          )
+          await client.query("DELETE FROM attendance WHERE student_id=$1", [
+            studentId,
+          ])
+          await client.query("DELETE FROM students WHERE id=$1", [studentId])
+          await client.query("COMMIT")
+          return send(res, 200, {
+            deleted: true,
+            studentId: Number(studentId),
+          })
+        } catch (error) {
+          await client.query("ROLLBACK")
+          throw error
+        } finally {
+          client.release()
+        }
+      }
+
       if (url.pathname.startsWith("/api/students/"))
         return send(res, 405, { error: "Method not allowed." })
 
@@ -1809,6 +2053,23 @@ export function createPostgresApiServer({
           "Register Number",
           100,
         ).toUpperCase()
+        const attemptId = requiredString(
+          body,
+          "attemptId",
+          "Login attempt ID",
+          36,
+        )
+        if (
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+            attemptId,
+          )
+        ) {
+          throw httpError(
+            400,
+            "VALIDATION_ERROR",
+            "Login attempt ID must be a valid UUID.",
+          )
+        }
 
         const client = await pool.connect()
 
@@ -1842,6 +2103,171 @@ export function createPostgresApiServer({
           }
 
           const date = businessDate()
+
+          const previousAttempt = await client.query(
+            `SELECT attempt.student_id,attempt.attendance_id,
+                    attempt.result_status,
+                    attempt.second_checkin_request_id,attendance.entry_time,
+                    attendance.exit_time,request.status AS request_status,
+                    request.requested_at,second.id AS second_checkin_id,
+                    second.entry_time AS second_entry_time,
+                    second.exit_time AS second_exit_time
+             FROM student_login_attempts attempt
+             JOIN attendance ON attendance.id=attempt.attendance_id
+             LEFT JOIN second_checkin_requests request
+               ON request.id=attempt.second_checkin_request_id
+             LEFT JOIN attendance_second_checkins second
+               ON second.request_id=attempt.second_checkin_request_id
+             WHERE attempt.attempt_id=$1
+             FOR UPDATE OF attempt`,
+            [attemptId],
+          )
+
+          if (previousAttempt.rowCount) {
+            const previous = previousAttempt.rows[0]
+            if (String(previous.student_id) !== String(student.id)) {
+              await client.query("ROLLBACK")
+              return send(res, 409, {
+                error: "This login attempt ID has already been used.",
+                code: "ATTEMPT_ID_REUSED",
+              })
+            }
+
+            if (previous.result_status === "checked_out") {
+              const hasSecondCheckin = previous.second_checkin_id !== null
+              await client.query("COMMIT")
+              return send(
+                res,
+                200,
+                {
+                  attendance: {
+                    id: Number(
+                      hasSecondCheckin
+                        ? previous.second_checkin_id
+                        : previous.attendance_id,
+                    ),
+                    markedAt: hasSecondCheckin
+                      ? previous.second_entry_time
+                      : previous.entry_time,
+                    exitTime: hasSecondCheckin
+                      ? previous.second_exit_time
+                      : previous.exit_time,
+                    status: "checked_out",
+                  },
+                },
+              )
+            }
+
+            const sessionCookie = await createStudentSession(
+              client,
+              student.id,
+              previous.attendance_id,
+              previous.second_checkin_id,
+              previous.second_checkin_request_id,
+            )
+            await client.query("COMMIT")
+
+            if (previous.request_status === "rejected") {
+              return send(
+                res,
+                403,
+                {
+                  error:
+                    "Your second login request was rejected by an administrator.",
+                  code: "SECOND_CHECK_IN_REJECTED",
+                  secondCheckInRequest: {
+                    id: Number(previous.second_checkin_request_id),
+                    requestedAt: previous.requested_at,
+                    status: "rejected",
+                  },
+                },
+                { "Set-Cookie": sessionCookie },
+              )
+            }
+
+            if (
+              previous.request_status === "pending" ||
+              previous.request_status === "approved"
+            ) {
+              return send(
+                res,
+                previous.request_status === "pending" ? 202 : 200,
+                {
+                  attendance: {
+                    id: Number(previous.attendance_id),
+                    markedAt: previous.entry_time,
+                    exitTime: previous.exit_time,
+                    status:
+                      previous.request_status === "pending"
+                        ? "second_check_in_pending"
+                        : "second_check_in_approved",
+                  },
+                  secondCheckInRequest: {
+                    id: Number(previous.second_checkin_request_id),
+                    requestedAt: previous.requested_at,
+                    status: previous.request_status,
+                  },
+                },
+                { "Set-Cookie": sessionCookie },
+              )
+            }
+
+            if (previous.request_status === "completed") {
+              const hasSecondCheckin = previous.second_checkin_id !== null
+              return send(
+                res,
+                200,
+                {
+                  attendance: {
+                    id: Number(
+                      hasSecondCheckin
+                        ? previous.second_checkin_id
+                        : previous.attendance_id,
+                    ),
+                    markedAt: hasSecondCheckin
+                      ? previous.second_entry_time
+                      : previous.entry_time,
+                    exitTime: hasSecondCheckin
+                      ? previous.second_exit_time
+                      : previous.exit_time,
+                    status: hasSecondCheckin
+                      ? previous.second_exit_time
+                        ? "already_completed"
+                        : "already_checked_in"
+                      : "already_completed",
+                  },
+                  secondCheckInRequest: {
+                    id: Number(previous.second_checkin_request_id),
+                    requestedAt: previous.requested_at,
+                    status: "completed",
+                  },
+                },
+                { "Set-Cookie": sessionCookie },
+              )
+            }
+
+            return send(
+              res,
+              200,
+              {
+                attendance: {
+                  id: Number(
+                    previous.second_checkin_id ?? previous.attendance_id,
+                  ),
+                  markedAt: previous.second_entry_time ?? previous.entry_time,
+                  exitTime: previous.second_exit_time ?? previous.exit_time,
+                  status: previous.second_checkin_id
+                    ? previous.second_exit_time
+                      ? "already_completed"
+                      : "already_checked_in"
+                    : previous.exit_time
+                      ? "already_completed"
+                      : "already_checked_in",
+                },
+              },
+              { "Set-Cookie": sessionCookie },
+            )
+          }
 
           const closure = await client.query(
             `WITH current_business_time AS (
@@ -1902,6 +2328,12 @@ export function createPostgresApiServer({
               student.id,
               inserted.rows[0].id,
             )
+            await client.query(
+              `INSERT INTO student_login_attempts(
+                 attempt_id,student_id,attendance_date,attendance_id,result_status
+               ) VALUES($1,$2,$3,$4,'entry_recorded')`,
+              [attemptId, student.id, date, inserted.rows[0].id],
+            )
 
             await client.query("COMMIT")
 
@@ -1928,20 +2360,49 @@ export function createPostgresApiServer({
 
           const originalAttendance = existing.rows[0]
           const secondEntry = await client.query(
-            `SELECT id,entry_time,exit_time
+            `SELECT id,entry_time,exit_time,request_id
              FROM attendance_second_checkins
              WHERE student_id=$1 AND attendance_date=$2
+             ORDER BY id DESC LIMIT 1
              FOR UPDATE`,
             [student.id, date],
           )
 
-          if (secondEntry.rowCount) {
+          if (secondEntry.rowCount && !secondEntry.rows[0].exit_time) {
             const second = secondEntry.rows[0]
+            const checkedOut = await client.query(
+              `UPDATE attendance_second_checkins
+               SET exit_time=clock_timestamp()
+               WHERE id=$1 AND student_id=$2 AND exit_time IS NULL
+               RETURNING id,exit_time`,
+              [second.id, student.id],
+            )
+            if (!checkedOut.rowCount) {
+              await client.query("ROLLBACK")
+              return send(res, 409, {
+                error: "This attendance is already checked out.",
+                code: "ATTENDANCE_COMPLETED",
+              })
+            }
             const sessionCookie = await createStudentSession(
               client,
               student.id,
               originalAttendance.id,
               second.id,
+              second.request_id,
+            )
+            await client.query(
+              `INSERT INTO student_login_attempts(
+                 attempt_id,student_id,attendance_date,attendance_id,
+                 second_checkin_request_id,result_status
+               ) VALUES($1,$2,$3,$4,$5,'checked_out')`,
+              [
+                attemptId,
+                student.id,
+                date,
+                originalAttendance.id,
+                second.request_id,
+              ],
             )
             await client.query("COMMIT")
 
@@ -1952,39 +2413,45 @@ export function createPostgresApiServer({
                 attendance: {
                   id: Number(second.id),
                   markedAt: second.entry_time,
-                  exitTime: second.exit_time,
-                  status: second.exit_time
-                    ? "already_completed"
-                    : "already_checked_in",
+                  exitTime: checkedOut.rows[0].exit_time,
+                  status: "checked_out",
                 },
               },
               { "Set-Cookie": sessionCookie },
             )
           }
 
-          const existingRequest = await client.query(
-            `SELECT id,status,requested_at
-             FROM second_checkin_requests
-             WHERE student_id=$1 AND attendance_date=$2
-               AND status IN ('pending','approved','rejected')
-             ORDER BY id DESC LIMIT 1 FOR UPDATE`,
-            [student.id, date],
-          )
-
-          if (existingRequest.rows[0]?.status === "rejected") {
-            await client.query("COMMIT")
-            return send(res, 403, {
-              error: "Your second login request was rejected by an administrator.",
-              code: "SECOND_CHECK_IN_REJECTED",
-            })
-          }
-
-          if (existingRequest.rows[0]?.status === "approved") {
-            const request = existingRequest.rows[0]
+          if (!originalAttendance.exit_time) {
+            const checkedOut = await client.query(
+              `UPDATE attendance
+               SET exit_time=clock_timestamp(),status='completed',updated_at=NOW()
+               WHERE id=$1 AND student_id=$2 AND exit_time IS NULL
+               RETURNING id,exit_time`,
+              [originalAttendance.id, student.id],
+            )
+            if (!checkedOut.rowCount) {
+              await client.query("ROLLBACK")
+              return send(res, 409, {
+                error: "This attendance is already checked out.",
+                code: "ATTENDANCE_COMPLETED",
+              })
+            }
+            await client.query(
+              `UPDATE attendance_sync_outbox
+               SET synced_at=NULL,next_attempt_at=NOW(),locked_until=NULL
+               WHERE attendance_id=$1`,
+              [originalAttendance.id],
+            )
             const sessionCookie = await createStudentSession(
               client,
               student.id,
               originalAttendance.id,
+            )
+            await client.query(
+              `INSERT INTO student_login_attempts(
+                 attempt_id,student_id,attendance_date,attendance_id,result_status
+               ) VALUES($1,$2,$3,$4,'checked_out')`,
+              [attemptId, student.id, date, originalAttendance.id],
             )
             await client.query("COMMIT")
 
@@ -1995,52 +2462,45 @@ export function createPostgresApiServer({
                 attendance: {
                   id: Number(originalAttendance.id),
                   markedAt: originalAttendance.entry_time,
-                  exitTime: originalAttendance.exit_time,
-                  status: "second_check_in_approved",
-                },
-                secondCheckInRequest: {
-                  id: Number(request.id),
-                  requestedAt: request.requested_at,
-                  status: "approved",
+                  exitTime: checkedOut.rows[0].exit_time,
+                  status: "checked_out",
                 },
               },
               { "Set-Cookie": sessionCookie },
             )
           }
 
-          const request =
-            existingRequest.rows[0] ??
-            (
-              await client.query(
-                `INSERT INTO second_checkin_requests(
-                   student_id,attendance_date,original_attendance_id
-                 ) VALUES($1,$2,$3)
-                 ON CONFLICT DO NOTHING
-                 RETURNING id,requested_at`,
-                [student.id, date, originalAttendance.id],
-              )
-            ).rows[0]
+          const pendingRequest = (
+            await client.query(
+              `INSERT INTO second_checkin_requests(
+                 student_id,attendance_date,original_attendance_id
+               ) VALUES($1,$2,$3)
+               RETURNING id,requested_at`,
+              [student.id, date, originalAttendance.id],
+            )
+          ).rows[0]
 
-          const pendingRequest = request
-            ? { id: request.id, requested_at: request.requested_at }
-            : (
-                await client.query(
-                  `SELECT id,requested_at
-                   FROM second_checkin_requests
-                   WHERE student_id=$1 AND attendance_date=$2 AND status='pending'
-                   ORDER BY id DESC LIMIT 1`,
-                  [student.id, date],
-                )
-              ).rows[0]
-
-          if (!pendingRequest) {
-            throw new Error("Unable to create or retrieve the pending request.")
-          }
+          await client.query(
+            `INSERT INTO student_login_attempts(
+               attempt_id,student_id,attendance_date,attendance_id,
+               second_checkin_request_id,result_status
+             ) VALUES($1,$2,$3,$4,$5,$6)`,
+            [
+              attemptId,
+              student.id,
+              date,
+              originalAttendance.id,
+              pendingRequest.id,
+              secondEntry.rowCount ? "already_completed" : "already_checked_in",
+            ],
+          )
 
           const sessionCookie = await createStudentSession(
             client,
             student.id,
             originalAttendance.id,
+            null,
+            pendingRequest.id,
           )
           await client.query("COMMIT")
 
@@ -2090,7 +2550,8 @@ export function createPostgresApiServer({
           await client.query("BEGIN")
 
           const session = await client.query(
-            `SELECT ss.student_id,ss.attendance_id,ss.second_checkin_id,s.active
+            `SELECT ss.student_id,ss.attendance_id,ss.second_checkin_id,
+                    ss.second_checkin_request_id,s.active
              FROM student_sessions ss
              JOIN students s ON s.id=ss.student_id
              WHERE ss.token_hash=$1 AND ss.expires_at>NOW()
@@ -2106,10 +2567,8 @@ export function createPostgresApiServer({
             })
           }
 
-          const {
-            student_id: studentId,
-            attendance_id: attendanceId,
-          } = session.rows[0]
+          const { student_id: studentId, attendance_id: attendanceId } =
+            session.rows[0]
 
           if (!session.rows[0].active) {
             await client.query("ROLLBACK")
@@ -2119,77 +2578,90 @@ export function createPostgresApiServer({
             })
           }
 
+          const requestId = session.rows[0].second_checkin_request_id
+
+          if (!requestId) {
+            await client.query("ROLLBACK")
+            return send(res, 409, {
+              error:
+                "This approval belongs to an older session and cannot be safely matched. Return to Student Login and submit your register number again to create a fresh approval request. The older request will not be reused.",
+              code: "LEGACY_APPROVAL_SESSION_UNLINKED",
+            })
+          }
+
+          const requestResult = await client.query(
+            `SELECT id,status,original_attendance_id
+             FROM second_checkin_requests
+             WHERE id=$1 AND student_id=$2
+             FOR UPDATE`,
+            [requestId, studentId],
+          )
+
+          if (!requestResult.rowCount) {
+            await client.query("ROLLBACK")
+            return send(res, 409, {
+              error: "There is no approved request for this login attempt.",
+              code: "SECOND_CHECK_IN_NOT_APPROVED",
+            })
+          }
+
+          const request = requestResult.rows[0]
+          if (String(request.original_attendance_id) !== String(attendanceId)) {
+            await client.query("ROLLBACK")
+            return send(res, 409, {
+              error:
+                "The approved request does not match this attendance session.",
+              code: "SECOND_CHECK_IN_SESSION_MISMATCH",
+            })
+          }
+
           const date = businessDate()
           const currentSecond = await client.query(
-            `SELECT id,entry_time,exit_time,original_attendance_id
+            `SELECT id,entry_time,exit_time,original_attendance_id,request_id
              FROM attendance_second_checkins
-             WHERE student_id=$1 AND attendance_date=$2
+             WHERE student_id=$1 AND attendance_date=$2 AND exit_time IS NULL
+             ORDER BY id DESC LIMIT 1
              FOR UPDATE`,
             [studentId, date],
           )
 
+          if (request.status === "pending") {
+            await client.query("ROLLBACK")
+            return send(res, 409, {
+              error: "Second Check-In Pending Admin Approval.",
+              code: "SECOND_CHECK_IN_PENDING",
+            })
+          }
+
+          if (request.status === "rejected") {
+            await client.query("ROLLBACK")
+            return send(res, 409, {
+              error: "This second check-in request was rejected.",
+              code: "SECOND_CHECK_IN_NOT_APPROVED",
+            })
+          }
+
+          if (request.status === "completed") {
+            await client.query("ROLLBACK")
+            return send(res, 409, {
+              error: "This approval has already been used.",
+              code: "SECOND_CHECK_IN_ALREADY_USED",
+            })
+          }
+
+          if (request.status !== "approved") {
+            await client.query("ROLLBACK")
+            return send(res, 409, {
+              error: "There is no approved request for this login attempt.",
+              code: "SECOND_CHECK_IN_NOT_APPROVED",
+            })
+          }
+
           if (currentSecond.rowCount) {
-            const second = currentSecond.rows[0]
-            if (
-              String(second.original_attendance_id) !== String(attendanceId)
-            ) {
-              await client.query("ROLLBACK")
-              return send(res, 409, {
-                error: "This session does not match today's approved check-in.",
-                code: "SECOND_CHECK_IN_SESSION_MISMATCH",
-              })
-            }
-            await client.query(
-              `UPDATE student_sessions
-               SET second_checkin_id=$1
-               WHERE student_id=$2 AND attendance_id=$3 AND expires_at>NOW()`,
-              [second.id, studentId, attendanceId],
-            )
-            await client.query("COMMIT")
-            return send(res, 200, {
-              attendance: {
-                id: Number(second.id),
-                markedAt: second.entry_time,
-                exitTime: second.exit_time,
-                status: second.exit_time
-                  ? "already_completed"
-                  : "already_checked_in",
-              },
-            })
-          }
-
-          const approvedRequest = await client.query(
-            `SELECT id,original_attendance_id
-             FROM second_checkin_requests
-             WHERE student_id=$1 AND attendance_date=$2 AND status='approved'
-             ORDER BY id DESC LIMIT 1 FOR UPDATE`,
-            [studentId, date],
-          )
-
-          if (!approvedRequest.rowCount) {
-            const pendingRequest = await client.query(
-              `SELECT id FROM second_checkin_requests
-               WHERE student_id=$1 AND attendance_date=$2 AND status='pending'
-               ORDER BY id DESC LIMIT 1`,
-              [studentId, date],
-            )
             await client.query("ROLLBACK")
             return send(res, 409, {
-              error: pendingRequest.rowCount
-                ? "Second Check-In Pending Admin Approval."
-                : "There is no approved second check-in request for today.",
-              code: pendingRequest.rowCount
-                ? "SECOND_CHECK_IN_PENDING"
-                : "SECOND_CHECK_IN_NOT_APPROVED",
-            })
-          }
-
-          const request = approvedRequest.rows[0]
-          if (String(request.original_attendance_id) !== String(attendanceId)) {
-            await client.query("ROLLBACK")
-            return send(res, 409, {
-              error: "The approved request does not match this attendance session.",
-              code: "SECOND_CHECK_IN_SESSION_MISMATCH",
+              error: "The previous check-in must be checked out first.",
+              code: "ATTENDANCE_ALREADY_ACTIVE",
             })
           }
 
@@ -2197,30 +2669,35 @@ export function createPostgresApiServer({
             `INSERT INTO attendance_second_checkins(
                student_id,attendance_date,original_attendance_id,request_id,entry_time
              ) VALUES($1,$2,$3,$4,clock_timestamp())
-             ON CONFLICT(student_id,attendance_date) DO NOTHING
              RETURNING id,entry_time,exit_time`,
             [studentId, date, attendanceId, request.id],
           )
 
-          if (!inserted.rowCount) {
-            throw new Error("Approved second check-in was not recorded.")
-          }
-
-          await client.query(
+          const consumed = await client.query(
             `UPDATE second_checkin_requests
-             SET status='completed' WHERE id=$1 AND status='approved'`,
+             SET status='completed',processed_at=COALESCE(processed_at,clock_timestamp())
+             WHERE id=$1 AND status='approved'`,
             [request.id],
           )
+          if (consumed.rowCount !== 1) {
+            await client.query("ROLLBACK")
+            return send(res, 409, {
+              error: "This approval has already been processed.",
+              code: "SECOND_CHECK_IN_ALREADY_USED",
+            })
+          }
 
           await client.query(
             `UPDATE student_sessions
              SET second_checkin_id=$1,
                  expires_at=NOW()+($2 * INTERVAL '1 hour')
-             WHERE student_id=$3 AND attendance_id=$4 AND expires_at>NOW()`,
+             WHERE token_hash=$4 AND student_id=$3
+               AND attendance_id=$5 AND expires_at>NOW()`,
             [
               inserted.rows[0].id,
               STUDENT_SESSION_HOURS,
               studentId,
+              studentSessionHash,
               attendanceId,
             ],
           )
@@ -2395,8 +2872,11 @@ export function createPostgresApiServer({
           await client.query("BEGIN")
 
           const request = await client.query(
-            `SELECT id FROM second_checkin_requests
-             WHERE id=$1 AND status='pending' FOR UPDATE`,
+            `SELECT r.id,r.student_id,r.attendance_date,r.original_attendance_id
+             FROM second_checkin_requests r
+             JOIN students s ON s.id=r.student_id
+             WHERE r.id=$1 AND r.status='pending'
+             FOR UPDATE OF s`,
             [secondCheckInRequestMatch[1]],
           )
 
@@ -2408,23 +2888,114 @@ export function createPostgresApiServer({
             })
           }
 
-          const status =
-            secondCheckInRequestMatch[2] === "approve"
-              ? "approved"
-              : "rejected"
+          const pending = request.rows[0]
+          const lockedRequest = await client.query(
+            `SELECT id FROM second_checkin_requests
+             WHERE id=$1 AND status='pending' FOR UPDATE`,
+            [pending.id],
+          )
+          if (!lockedRequest.rowCount) {
+            await client.query("ROLLBACK")
+            return send(res, 404, {
+              error: "Pending second check-in request not found.",
+              code: "REQUEST_NOT_FOUND",
+            })
+          }
+
+          const approving = secondCheckInRequestMatch[2] === "approve"
+          let approvedAttendance
+          if (approving) {
+            const date = businessDate()
+            if (pending.attendance_date !== date) {
+              await client.query("ROLLBACK")
+              return send(res, 409, {
+                error: "This attendance approval request has expired.",
+                code: "SECOND_CHECK_IN_EXPIRED",
+              })
+            }
+
+            const originalAttendance = await client.query(
+              `SELECT id,exit_time
+               FROM attendance
+               WHERE id=$1 AND student_id=$2 AND attendance_date=$3
+               FOR UPDATE`,
+              [
+                pending.original_attendance_id,
+                pending.student_id,
+                pending.attendance_date,
+              ],
+            )
+            if (
+              !originalAttendance.rowCount ||
+              !originalAttendance.rows[0].exit_time
+            ) {
+              await client.query("ROLLBACK")
+              return send(res, 409, {
+                error: "The previous attendance session must be checked out first.",
+                code: "ATTENDANCE_NOT_CHECKED_OUT",
+              })
+            }
+
+            const activeAttendance = await client.query(
+              `SELECT id FROM attendance_second_checkins
+               WHERE student_id=$1 AND attendance_date=$2 AND exit_time IS NULL
+               LIMIT 1 FOR UPDATE`,
+              [pending.student_id, pending.attendance_date],
+            )
+            if (activeAttendance.rowCount) {
+              await client.query("ROLLBACK")
+              return send(res, 409, {
+                error: "The student's previous attendance session is still active.",
+                code: "ATTENDANCE_ALREADY_ACTIVE",
+              })
+            }
+
+            approvedAttendance = await client.query(
+              `INSERT INTO attendance_second_checkins(
+                 student_id,attendance_date,original_attendance_id,request_id,entry_time
+               ) VALUES($1,$2,$3,$4,clock_timestamp())
+               RETURNING id`,
+              [
+                pending.student_id,
+                pending.attendance_date,
+                pending.original_attendance_id,
+                pending.id,
+              ],
+            )
+          }
+
+          const status = approving ? "completed" : "rejected"
           const processed = await client.query(
             `UPDATE second_checkin_requests
              SET status=$1,processed_by=$2,processed_at=clock_timestamp()
              WHERE id=$3 AND status='pending'`,
-            [status, admin.id, request.rows[0].id],
+            [status, admin.id, pending.id],
           )
 
           if (processed.rowCount !== 1) {
             throw new Error("Second check-in request was not processed.")
           }
 
+          if (approving) {
+            await client.query(
+              `UPDATE student_sessions
+               SET second_checkin_id=$1
+               WHERE student_id=$2 AND attendance_id=$3
+                 AND second_checkin_request_id=$4`,
+              [
+                approvedAttendance.rows[0].id,
+                pending.student_id,
+                pending.original_attendance_id,
+                pending.id,
+              ],
+            )
+          }
+
           await client.query("COMMIT")
-          return send(res, 200, { success: true, status })
+          return send(res, 200, {
+            success: true,
+            status: approving ? "approved" : status,
+          })
         } catch (error) {
           await client.query("ROLLBACK")
           throw error
@@ -2786,7 +3357,9 @@ export function createPostgresApiServer({
             try {
               await client.query("ROLLBACK")
             } catch {
-              console.error("Unable to roll back failed promotion metadata save.")
+              console.error(
+                "Unable to roll back failed promotion metadata save.",
+              )
             }
           }
           if (!committed) {
@@ -2794,7 +3367,9 @@ export function createPostgresApiServer({
               await queueCloudinaryCleanup(pool, stored.publicId)
               await processCloudinaryCleanup(pool)
             } catch {
-              console.error("Unable to clean up failed promotional image upload.")
+              console.error(
+                "Unable to clean up failed promotional image upload.",
+              )
             }
           }
           throw error
@@ -2853,7 +3428,11 @@ export function createPostgresApiServer({
             ],
           )
           if (!result.rowCount)
-            throw httpError(404, "PROMOTION_NOT_FOUND", "Promotional image not found.")
+            throw httpError(
+              404,
+              "PROMOTION_NOT_FOUND",
+              "Promotional image not found.",
+            )
           const previousPublicId = existing.rows[0].cloudinary_public_id
           if (previousPublicId && previousPublicId !== stored.publicId) {
             const references = await client.query(
@@ -2893,7 +3472,10 @@ export function createPostgresApiServer({
           try {
             await processCloudinaryCleanup(pool)
           } catch (error) {
-            console.error("Unable to process replaced Cloudinary image cleanup:", error.message)
+            console.error(
+              "Unable to process replaced Cloudinary image cleanup:",
+              error.message,
+            )
           }
         }
 
@@ -3084,7 +3666,10 @@ export function createPostgresApiServer({
           try {
             await processCloudinaryCleanup(pool)
           } catch (error) {
-            console.error("Unable to process deleted Cloudinary image cleanup:", error.message)
+            console.error(
+              "Unable to process deleted Cloudinary image cleanup:",
+              error.message,
+            )
           }
         }
         return send(res, 200, { deleted: true })
@@ -3107,7 +3692,7 @@ export function createPostgresApiServer({
           `PostgreSQL API error (${req.method} ${req.url?.split("?")[0] ?? "/"}, ${errorCode ?? "UNEXPECTED_ERROR"}):`,
           databaseUnavailable
             ? "Transient database connection failure."
-            : error.cause?.message ?? error.message,
+            : (error.cause?.message ?? error.message),
         )
 
       if (res.headersSent) return res.destroy(error)

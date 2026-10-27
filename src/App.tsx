@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import type { FormEvent } from "react"
 import { adminApi, ApiError, attendanceApi, promotionApi } from "./api"
 import type { PromotionRecord } from "./api"
@@ -20,6 +20,7 @@ type AttendanceState =
   | "second-check-in-pending"
   | "second-check-in-approved"
   | "second-check-in-rejected"
+  | "second-check-in-recovery"
 type AppView = "student" | "admin-login" | "admin-dashboard"
 type Promotion = PromotionRecord
 
@@ -179,27 +180,34 @@ function StatusCard({
     },
     "second-check-in-pending": {
       label: "Approval Required",
-      title: "Second Check-In Pending Admin Approval",
+      title: "Check-In Pending Admin Approval",
       description:
-        "Your original attendance time is unchanged. An administrator must approve this second check-in.",
+        "Your recorded attendance times are unchanged. An administrator must approve this new check-in.",
       note: requestedAt
         ? `Request sent: ${formatIndiaDate(requestedAt)} ${formatIndiaTime(requestedAt)}`
         : "Your request is waiting for an administrator.",
     },
     "second-check-in-approved": {
       label: "Request Approved",
-      title: "Second Check-In Approved",
-      description: "Complete your approved second check-in to continue.",
+      title: "Check-In Approved",
+      description: "Complete your approved check-in to continue.",
       note: requestedAt
         ? `Approved request from ${formatIndiaDate(requestedAt)} ${formatIndiaTime(requestedAt)}`
         : "Your administrator approved the request.",
     },
     "second-check-in-rejected": {
       label: "Request Rejected",
-      title: "Second Check-In Not Approved",
+      title: "Check-In Not Approved",
       description:
         "Your original attendance record and check-in time have not been changed.",
       note: "Contact your administrator if you think this was a mistake.",
+    },
+    "second-check-in-recovery": {
+      label: "Approval Session Expired",
+      title: "Start a Fresh Approval Request",
+      description:
+        "This older session cannot be safely matched to a specific approval request.",
+      note: "Return to Student Login and submit your register number again. A fresh request will be created; the older approval will not be reused.",
     },
   }[state]
 
@@ -240,16 +248,21 @@ function StatusCard({
         </p>
       )}
       {state === "active" ? (
-        <Button onClick={onCheckOut} disabled={isCheckingOut}>
-          {isCheckingOut ? (
-            <>
-              <span className="spinner" />
-              Checking out...
-            </>
-          ) : (
-            "Check Out"
-          )}
-        </Button>
+        <>
+          <Button onClick={onCheckOut} disabled={isCheckingOut}>
+            {isCheckingOut ? (
+              <>
+                <span className="spinner" />
+                Checking out...
+              </>
+            ) : (
+              "Check Out"
+            )}
+          </Button>
+          <Button variant="secondary" onClick={onBack}>
+            Back
+          </Button>
+        </>
       ) : state === "second-check-in-pending" ? (
         <Button onClick={onRefreshApproval} disabled={isRefreshingApproval}>
           {isRefreshingApproval ? "Checking approval..." : "Check approval status"}
@@ -260,8 +273,12 @@ function StatusCard({
           disabled={isCompletingSecondCheckIn}
         >
           {isCompletingSecondCheckIn
-            ? "Recording second check-in..."
-            : "Complete second check-in"}
+            ? "Recording approved check-in..."
+            : "Complete approved check-in"}
+        </Button>
+      ) : state === "second-check-in-recovery" ? (
+        <Button variant="secondary" onClick={onBack}>
+          Return to Student Login
         </Button>
       ) : state === "success" ||
         state === "completed" ||
@@ -301,6 +318,8 @@ function StudentLogin({
   const [isRestoring, setIsRestoring] = useState(true)
   const [serviceMessage, setServiceMessage] = useState("")
   const [currentTime, setCurrentTime] = useState(() => new Date())
+  const loginAttemptId = useRef<string | null>(null)
+  const isSubmittingLogin = useRef(false)
 
   useEffect(() => {
     const interval = window.setInterval(() => setCurrentTime(new Date()), 1000)
@@ -340,6 +359,14 @@ function StudentLogin({
             error.code === "STUDENT_SESSION_REQUIRED"
           )
         ) {
+          if (
+            error instanceof ApiError &&
+            error.code === "LEGACY_APPROVAL_SESSION_UNLINKED"
+          ) {
+            setState("second-check-in-recovery")
+            setServiceMessage(error.message)
+            return
+          }
           setServiceMessage(
             error instanceof Error
               ? error.message
@@ -408,6 +435,14 @@ function StudentLogin({
         })
         .catch((error: unknown) => {
           if (cancelled) return
+          if (
+            error instanceof ApiError &&
+            error.code === "LEGACY_APPROVAL_SESSION_UNLINKED"
+          ) {
+            setState("second-check-in-recovery")
+            setServiceMessage(error.message)
+            return
+          }
           setServiceMessage(
             error instanceof Error
               ? error.message
@@ -424,11 +459,15 @@ function StudentLogin({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (!registerNumber.trim()) return
+    if (!registerNumber.trim() || isSubmittingLogin.current) return
+    isSubmittingLogin.current = true
+    const attemptId = loginAttemptId.current ?? crypto.randomUUID()
+    loginAttemptId.current = attemptId
     setState("loading")
     setServiceMessage("")
     try {
-      const result = await attendanceApi.mark(registerNumber)
+      const result = await attendanceApi.mark(registerNumber, attemptId)
+      loginAttemptId.current = null
       setMarkedAt(result.attendance.markedAt)
       setExitTime(result.attendance.exitTime ?? undefined)
       if (result.attendance.status === "second_check_in_pending") {
@@ -442,12 +481,21 @@ function StudentLogin({
           result.attendance.status === "entry_recorded" ||
             result.attendance.status === "second_entry_recorded"
             ? "success"
-            : result.attendance.status === "already_checked_in"
-              ? "active"
-              : "completed",
+            : result.attendance.status === "checked_out"
+              ? "checked-out"
+              : result.attendance.status === "already_checked_in"
+                ? "active"
+                : "completed",
         )
       }
     } catch (error) {
+      if (
+        error instanceof ApiError &&
+        error.status > 0 &&
+        error.status < 500
+      ) {
+        loginAttemptId.current = null
+      }
       if (error instanceof ApiError && error.code === "STUDENT_NOT_FOUND")
         setState("invalid")
       else if (
@@ -472,6 +520,8 @@ function StudentLogin({
         )
         setState("error")
       }
+    } finally {
+      isSubmittingLogin.current = false
     }
   }
 
@@ -530,11 +580,19 @@ function StudentLogin({
                 : "active",
       )
     } catch (error) {
-      setServiceMessage(
-        error instanceof Error
-          ? error.message
-          : "Unable to check the approval status.",
-      )
+      if (
+        error instanceof ApiError &&
+        error.code === "LEGACY_APPROVAL_SESSION_UNLINKED"
+      ) {
+        setState("second-check-in-recovery")
+        setServiceMessage(error.message)
+      } else {
+        setServiceMessage(
+          error instanceof Error
+            ? error.message
+            : "Unable to check the approval status.",
+        )
+      }
     } finally {
       setIsRefreshingApproval(false)
     }
@@ -562,6 +620,12 @@ function StudentLogin({
         setState("second-check-in-pending")
       } else if (
         error instanceof ApiError &&
+        error.code === "LEGACY_APPROVAL_SESSION_UNLINKED"
+      ) {
+        setState("second-check-in-recovery")
+        setServiceMessage(error.message)
+      } else if (
+        error instanceof ApiError &&
         error.code === "SECOND_CHECK_IN_NOT_APPROVED"
       ) {
         setState("second-check-in-rejected")
@@ -569,7 +633,7 @@ function StudentLogin({
         setServiceMessage(
           error instanceof Error
             ? error.message
-            : "Unable to complete the second check-in.",
+            : "Unable to complete the approved check-in.",
         )
       }
     } finally {
@@ -600,6 +664,16 @@ function StudentLogin({
         </div>
       </div>
       <div className="login-content">
+        {state === "second-check-in-pending" && (
+          <div className="pending-back-row">
+            <Button variant="secondary" onClick={returnToRegisterForm}>
+              <span aria-hidden="true" className="back-arrow">
+                ←
+              </span>
+              Back
+            </Button>
+          </div>
+        )}
         <p className="india-clock">
           <Icon name="clock" />
           <span>{formatIndiaTime(currentTime)} IST</span>

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict"
 
-import { randomBytes, scryptSync } from "node:crypto"
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  scryptSync,
+} from "node:crypto"
 
 import { readFile } from "node:fs/promises"
 
@@ -109,13 +114,17 @@ async function api(
     studentAuthenticated = false,
   } = {},
 ) {
+  const requestBody =
+    path === "/api/attendance" && method === "POST" && body
+      ? { ...body, attemptId: body.attemptId ?? randomUUID() }
+      : body
   const response = await fetch(`${baseUrl}${path}`, {
     method,
 
     headers: {
       "X-Requested-With": "CSCAttendance",
 
-      ...(body ? { "Content-Type": "application/json" } : {}),
+      ...(requestBody ? { "Content-Type": "application/json" } : {}),
 
       ...(authenticated && cookie ? { Cookie: cookie } : {}),
       ...(studentAuthenticated && studentCookie
@@ -123,7 +132,7 @@ async function api(
         : {}),
     },
 
-    body: body ? JSON.stringify(body) : undefined,
+    body: requestBody ? JSON.stringify(requestBody) : undefined,
   })
 
   if (path === "/api/attendance" && response.headers.get("set-cookie")) {
@@ -187,6 +196,103 @@ describe(
       await adminPool?.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
 
       await adminPool?.end()
+    })
+
+    test("schema upgrade replaces legacy daily uniqueness without deleting attendance history", async () => {
+      const student = await pool.query(
+        "INSERT INTO students(register_number,name) VALUES($1,$2) RETURNING id",
+        ["PGMIGRATION1001", "Migration History Student"],
+      )
+      const attendance = await pool.query(
+        `INSERT INTO attendance(student_id,attendance_date,entry_time,exit_time,status)
+         VALUES($1,$2,clock_timestamp()-INTERVAL '2 hours',
+                clock_timestamp()-INTERVAL '1 hour','completed')
+         RETURNING id`,
+        [student.rows[0].id, businessDate()],
+      )
+      const request = await pool.query(
+        `INSERT INTO second_checkin_requests(
+           student_id,attendance_date,original_attendance_id,status,processed_at
+         ) VALUES($1,$2,$3,'completed',clock_timestamp()) RETURNING id`,
+        [student.rows[0].id, businessDate(), attendance.rows[0].id],
+      )
+      const secondary = await pool.query(
+        `INSERT INTO attendance_second_checkins(
+           student_id,attendance_date,original_attendance_id,request_id,
+           entry_time,exit_time
+         ) VALUES($1,$2,$3,$4,clock_timestamp()-INTERVAL '45 minutes',
+                  clock_timestamp()-INTERVAL '30 minutes')
+         RETURNING id`,
+        [
+          student.rows[0].id,
+          businessDate(),
+          attendance.rows[0].id,
+          request.rows[0].id,
+        ],
+      )
+
+      await pool.query(
+        `ALTER TABLE attendance_second_checkins
+         ADD CONSTRAINT attendance_second_checkins_student_id_attendance_date_key
+         UNIQUE(student_id,attendance_date)`,
+      )
+      await pool.query(
+        `CREATE UNIQUE INDEX idx_one_pending_second_checkin_per_day
+         ON second_checkin_requests(student_id,attendance_date)
+         WHERE status='pending'`,
+      )
+      await pool.query(
+        await readFile(
+          new URL("./postgres-schema.sql", import.meta.url),
+          "utf8",
+        ),
+      )
+
+      const history = await pool.query(
+        `SELECT id,request_id,exit_time
+         FROM attendance_second_checkins WHERE id=$1`,
+        [secondary.rows[0].id],
+      )
+      assert.equal(history.rowCount, 1)
+      assert.equal(Number(history.rows[0].request_id), Number(request.rows[0].id))
+      assert.ok(history.rows[0].exit_time)
+
+      const constraints = await pool.query(
+        `SELECT 1 FROM pg_constraint
+         WHERE conrelid='attendance_second_checkins'::regclass
+           AND conname='attendance_second_checkins_student_id_attendance_date_key'`,
+      )
+      assert.equal(constraints.rowCount, 0)
+      const indexes = await pool.query(
+        `SELECT indexname,indexdef FROM pg_indexes
+         WHERE schemaname=current_schema()
+           AND indexname IN (
+             'idx_one_pending_second_checkin_per_day',
+             'idx_one_active_second_checkin_per_day'
+           )`,
+      )
+      assert.deepEqual(
+        indexes.rows.map((row) => row.indexname).sort(),
+        ["idx_one_active_second_checkin_per_day"],
+      )
+      assert.match(indexes.rows[0].indexdef, /WHERE \(exit_time IS NULL\)/i)
+      const version = await pool.query(
+        "SELECT 1 FROM schema_migrations WHERE version=7",
+      )
+      assert.equal(version.rowCount, 1)
+      const checkoutAttempt = await pool.query(
+        `INSERT INTO student_login_attempts(
+           attempt_id,student_id,attendance_date,attendance_id,result_status
+         ) VALUES($1,$2,$3,$4,'checked_out')
+         RETURNING result_status`,
+        [
+          randomUUID(),
+          student.rows[0].id,
+          businessDate(),
+          attendance.rows[0].id,
+        ],
+      )
+      assert.equal(checkoutAttempt.rows[0].result_status, "checked_out")
     })
 
     test("daily dashboard is Admin-protected and returns roster-aware present, absent, and closure data", async () => {
@@ -416,11 +522,18 @@ describe(
         first.payload.attendance.id,
         student.rows[0].id,
       )
+      const duplicateAttemptId = randomUUID()
 
       const results = await Promise.all([
-        api("/api/attendance", { method: "POST", body: { registerNumber } }),
+        api("/api/attendance", {
+          method: "POST",
+          body: { registerNumber, attemptId: duplicateAttemptId },
+        }),
 
-        api("/api/attendance", { method: "POST", body: { registerNumber } }),
+        api("/api/attendance", {
+          method: "POST",
+          body: { registerNumber, attemptId: duplicateAttemptId },
+        }),
       ])
 
       assert.deepEqual(
@@ -453,6 +566,156 @@ describe(
       assert.equal(pendingRequest.rows[0].status, "pending")
     })
 
+    test("concurrent first check-ins preserve one daily attendance row without approving an active check-in", async () => {
+      registerNumber = "PGCONCURRENT1001"
+      const student = await pool.query(
+        "INSERT INTO students(register_number,name) VALUES($1,$2) RETURNING id",
+        [registerNumber, "Concurrent Login Student"],
+      )
+      const [firstAttemptId, secondAttemptId] = [randomUUID(), randomUUID()]
+
+      const results = await Promise.all([
+        api("/api/attendance", {
+          method: "POST",
+          body: { registerNumber, attemptId: firstAttemptId },
+        }),
+        api("/api/attendance", {
+          method: "POST",
+          body: { registerNumber, attemptId: secondAttemptId },
+        }),
+      ])
+
+      assert.deepEqual(
+        results.map(({ response }) => response.status).sort(),
+        [200, 201],
+      )
+      const counts = await pool.query(
+        `SELECT
+           (SELECT COUNT(*)::int FROM attendance
+            WHERE student_id=$1 AND attendance_date=$2) AS attendance_count,
+           (SELECT COUNT(*)::int FROM student_login_attempts
+            WHERE student_id=$1 AND attendance_date=$2) AS attempt_count,
+           (SELECT COUNT(*)::int FROM second_checkin_requests
+            WHERE student_id=$1 AND attendance_date=$2) AS request_count`,
+        [student.rows[0].id, businessDate()],
+      )
+      assert.deepEqual(counts.rows[0], {
+        attendance_count: 1,
+        attempt_count: 2,
+        request_count: 0,
+      })
+    })
+
+    test("legacy session without a request link fails safely and recovers only with a fresh approval", async () => {
+      registerNumber = "PGLEGACY1001"
+      const student = await pool.query(
+        "INSERT INTO students(register_number,name) VALUES($1,$2) RETURNING id",
+        [registerNumber, "Legacy Approval Student"],
+      )
+      const first = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber },
+      })
+      assert.equal(first.response.status, 201)
+      const checkout = await api("/api/attendance/check-out", {
+        method: "POST",
+        studentAuthenticated: true,
+      })
+      assert.equal(checkout.response.status, 200)
+
+      const legacyAttempt = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: randomUUID() },
+      })
+      assert.equal(legacyAttempt.response.status, 202)
+      const legacyRequestId = legacyAttempt.payload.secondCheckInRequest.id
+      const legacyApproval = await api(
+        `/api/admin/second-check-in-requests/${legacyRequestId}/approve`,
+        { method: "POST", authenticated: true },
+      )
+      assert.equal(legacyApproval.response.status, 200)
+
+      const sessionToken = studentCookie.slice("csc_student_session=".length)
+      const sessionTokenHash = createHash("sha256")
+        .update(sessionToken)
+        .digest("hex")
+      await pool.query(
+        `UPDATE student_sessions SET second_checkin_request_id=NULL
+         WHERE token_hash=$1`,
+        [sessionTokenHash],
+      )
+
+      const restoredSession = await api("/api/attendance/session", {
+        studentAuthenticated: true,
+      })
+      assert.equal(restoredSession.response.status, 409)
+      assert.equal(
+        restoredSession.payload.code,
+        "LEGACY_APPROVAL_SESSION_UNLINKED",
+      )
+      const unsafeCompletion = await api(
+        "/api/attendance/second-check-in/complete",
+        { method: "POST", studentAuthenticated: true },
+      )
+      assert.equal(unsafeCompletion.response.status, 409)
+      assert.equal(
+        unsafeCompletion.payload.code,
+        "LEGACY_APPROVAL_SESSION_UNLINKED",
+      )
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT status FROM second_checkin_requests WHERE id=$1",
+            [legacyRequestId],
+          )
+        ).rows[0].status,
+        "approved",
+      )
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT COUNT(*)::int AS count FROM attendance_second_checkins WHERE student_id=$1",
+            [student.rows[0].id],
+          )
+        ).rows[0].count,
+        0,
+      )
+
+      const freshAttempt = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: randomUUID() },
+      })
+      assert.equal(freshAttempt.response.status, 202)
+      const freshRequestId = freshAttempt.payload.secondCheckInRequest.id
+      assert.notEqual(freshRequestId, legacyRequestId)
+      const freshApproval = await api(
+        `/api/admin/second-check-in-requests/${freshRequestId}/approve`,
+        { method: "POST", authenticated: true },
+      )
+      assert.equal(freshApproval.response.status, 200)
+      const completion = await api(
+        "/api/attendance/second-check-in/complete",
+        { method: "POST", studentAuthenticated: true },
+      )
+      assert.equal(completion.response.status, 201)
+      const recorded = await pool.query(
+        `SELECT id,request_id FROM attendance_second_checkins
+         WHERE student_id=$1`,
+        [student.rows[0].id],
+      )
+      assert.equal(recorded.rowCount, 1)
+      assert.equal(Number(recorded.rows[0].request_id), freshRequestId)
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT COUNT(*)::int AS count FROM attendance WHERE student_id=$1 AND attendance_date=$2",
+            [student.rows[0].id, businessDate()],
+          )
+        ).rows[0].count,
+        1,
+      )
+    })
+
     test("checkout then second-login request, rejection, approval, duplicate prevention, and next-day attendance", async () => {
       registerNumber = "PGSECOND1001"
       const student = await pool.query(
@@ -461,19 +724,69 @@ describe(
       )
       const studentId = student.rows[0].id
 
+      const firstAttemptId = randomUUID()
       const first = await api("/api/attendance", {
         method: "POST",
-        body: { registerNumber },
+        body: { registerNumber, attemptId: firstAttemptId },
       })
       assert.equal(first.response.status, 201)
+      const retriedFirst = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: firstAttemptId },
+      })
+      assert.equal(retriedFirst.response.status, 200)
+      assert.equal(
+        retriedFirst.payload.attendance.id,
+        first.payload.attendance.id,
+      )
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT COUNT(*)::int AS count FROM second_checkin_requests WHERE student_id=$1",
+            [student.rows[0].id],
+          )
+        ).rows[0].count,
+        0,
+      )
+      const checkoutAttemptId = randomUUID()
+      const activeAttempt = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: checkoutAttemptId },
+      })
+      assert.equal(activeAttempt.response.status, 200)
+      assert.equal(activeAttempt.payload.attendance.status, "checked_out")
+      assert.ok(activeAttempt.payload.attendance.exitTime)
+      const replayedCheckout = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: checkoutAttemptId },
+      })
+      assert.equal(replayedCheckout.response.status, 200)
+      assert.equal(replayedCheckout.payload.attendance.status, "checked_out")
+      assert.equal(
+        replayedCheckout.payload.attendance.exitTime,
+        activeAttempt.payload.attendance.exitTime,
+      )
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT COUNT(*)::int AS count FROM second_checkin_requests WHERE student_id=$1",
+            [studentId],
+          )
+        ).rows[0].count,
+        0,
+      )
       const originalEntryTime = first.payload.attendance.markedAt
       const originalAttendanceId = first.payload.attendance.id
-      const originalCheckOut = await api("/api/attendance/check-out", {
-        method: "POST",
-        studentAuthenticated: true,
-      })
-      assert.equal(originalCheckOut.response.status, 200)
-      const originalExitTime = originalCheckOut.payload.attendance.exitTime
+      const originalExitTime = activeAttempt.payload.attendance.exitTime
+      const firstAttendanceAfterCheckOut = await pool.query(
+        "SELECT exit_time,status FROM attendance WHERE id=$1",
+        [originalAttendanceId],
+      )
+      assert.equal(
+        firstAttendanceAfterCheckOut.rows[0].exit_time.toISOString(),
+        new Date(originalExitTime).toISOString(),
+      )
+      assert.equal(firstAttendanceAfterCheckOut.rows[0].status, "completed")
 
       studentCookie = undefined
       const unauthenticatedCompletion = await api(
@@ -481,9 +794,10 @@ describe(
         { method: "POST", studentAuthenticated: true },
       )
       assert.equal(unauthenticatedCompletion.response.status, 401)
+      const secondAttemptId = randomUUID()
       const secondAttempt = await api("/api/attendance", {
         method: "POST",
-        body: { registerNumber },
+        body: { registerNumber, attemptId: secondAttemptId },
       })
       assert.equal(secondAttempt.response.status, 202)
       assert.equal(
@@ -492,15 +806,43 @@ describe(
       )
       const rejectedRequestId =
         secondAttempt.payload.secondCheckInRequest.id
+      const repeatedSecondAttempt = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: secondAttemptId },
+      })
+      assert.equal(repeatedSecondAttempt.response.status, 202)
+      assert.equal(
+        repeatedSecondAttempt.payload.secondCheckInRequest.id,
+        rejectedRequestId,
+      )
+      const pendingSession = await api("/api/attendance/session", {
+        studentAuthenticated: true,
+      })
+      assert.equal(
+        pendingSession.payload.secondCheckInRequest.id,
+        rejectedRequestId,
+      )
+      assert.equal(
+        pendingSession.payload.secondCheckInRequest.status,
+        "pending",
+      )
+      assert.equal(pendingSession.payload.attendance.status, "completed")
+      const polledPendingSession = await api("/api/attendance/session", {
+        studentAuthenticated: true,
+      })
+      assert.equal(
+        polledPendingSession.payload.secondCheckInRequest.id,
+        rejectedRequestId,
+      )
 
       const pendingAttempts = await Promise.all([
         api("/api/attendance", {
           method: "POST",
-          body: { registerNumber },
+          body: { registerNumber, attemptId: secondAttemptId },
         }),
         api("/api/attendance", {
           method: "POST",
-          body: { registerNumber },
+          body: { registerNumber, attemptId: secondAttemptId },
         }),
       ])
       assert.deepEqual(
@@ -512,6 +854,17 @@ describe(
           ({ payload }) => payload.secondCheckInRequest.id,
         ),
         [rejectedRequestId, rejectedRequestId],
+      )
+      assert.equal(
+        (
+          await pool.query(
+            `SELECT COUNT(*)::int AS count
+             FROM second_checkin_requests
+             WHERE student_id=$1 AND status='pending'`,
+            [studentId],
+          )
+        ).rows[0].count,
+        1,
       )
       const prematureCompletion = await api(
         "/api/attendance/second-check-in/complete",
@@ -565,9 +918,19 @@ describe(
         studentAuthenticated: true,
       })
       assert.equal(
+        rejectedSession.payload.secondCheckInRequest.id,
+        rejectedRequestId,
+      )
+      assert.equal(
         rejectedSession.payload.secondCheckInRequest.status,
         "rejected",
       )
+      const replayRejectedAttempt = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: secondAttemptId },
+      })
+      assert.equal(replayRejectedAttempt.response.status, 403)
+      assert.equal(replayRejectedAttempt.payload.code, "SECOND_CHECK_IN_REJECTED")
       assert.equal(
         (
           await pool.query(
@@ -582,8 +945,16 @@ describe(
         method: "POST",
         body: { registerNumber },
       })
-      assert.equal(retryAfterReject.response.status, 403)
-      assert.equal(retryAfterReject.payload.code, "SECOND_CHECK_IN_REJECTED")
+      assert.equal(retryAfterReject.response.status, 202)
+      assert.notEqual(
+        retryAfterReject.payload.secondCheckInRequest.id,
+        rejectedRequestId,
+      )
+      const retryReject = await api(
+        `/api/admin/second-check-in-requests/${retryAfterReject.payload.secondCheckInRequest.id}/reject`,
+        { method: "POST", authenticated: true },
+      )
+      assert.equal(retryReject.response.status, 200)
 
       registerNumber = "PGSECOND1002"
       const approvedStudent = await pool.query(
@@ -598,11 +969,15 @@ describe(
       assert.equal(approvedFirst.response.status, 201)
       const approvedOriginalAttendanceId = approvedFirst.payload.attendance.id
       const approvedOriginalEntryTime = approvedFirst.payload.attendance.markedAt
-      const approvedFirstCheckOut = await api("/api/attendance/check-out", {
+      const approvedFirstCheckOut = await api("/api/attendance", {
         method: "POST",
-        studentAuthenticated: true,
+        body: { registerNumber, attemptId: randomUUID() },
       })
       assert.equal(approvedFirstCheckOut.response.status, 200)
+      assert.equal(
+        approvedFirstCheckOut.payload.attendance.status,
+        "checked_out",
+      )
       const approvedOriginalExitTime =
         approvedFirstCheckOut.payload.attendance.exitTime
       const approvedSecondAttempt = await api("/api/attendance", {
@@ -618,31 +993,26 @@ describe(
         { method: "POST", authenticated: true },
       )
       assert.equal(approve.response.status, 200)
-      const approvedAttempt = await api("/api/attendance", {
-        method: "POST",
-        body: { registerNumber },
-      })
-      assert.equal(approvedAttempt.response.status, 200)
-      assert.equal(
-        approvedAttempt.payload.attendance.status,
-        "second_check_in_approved",
+      const duplicateApprove = await api(
+        `/api/admin/second-check-in-requests/${approvedRequestId}/approve`,
+        { method: "POST", authenticated: true },
       )
+      assert.equal(duplicateApprove.response.status, 404)
       const approvedSession = await api("/api/attendance/session", {
         studentAuthenticated: true,
       })
       assert.equal(
+        approvedSession.payload.secondCheckInRequest.id,
+        approvedRequestId,
+      )
+      assert.equal(
         approvedSession.payload.secondCheckInRequest.status,
-        "approved",
+        "completed",
       )
+      assert.equal(approvedSession.payload.attendance.status, "present")
 
-      const second = await api(
-        "/api/attendance/second-check-in/complete",
-        { method: "POST", studentAuthenticated: true },
-      )
-      assert.equal(second.response.status, 201)
-      assert.equal(second.payload.attendance.status, "second_entry_recorded")
       const secondRecord = await pool.query(
-        `SELECT entry_time,exit_time,request_id
+        `SELECT id,entry_time,exit_time,request_id
          FROM attendance_second_checkins
          WHERE student_id=$1 AND attendance_date=$2`,
         [approvedStudentId, businessDate()],
@@ -652,6 +1022,12 @@ describe(
         Number(secondRecord.rows[0].request_id),
         approvedRequestId,
       )
+      assert.equal(
+        Number(approvedSession.payload.attendance.id),
+        Number(secondRecord.rows[0].id),
+      )
+      assert.ok(secondRecord.rows[0].entry_time)
+      assert.equal(secondRecord.rows[0].exit_time, null)
       assert.equal(
         (
           await pool.query(
@@ -674,14 +1050,19 @@ describe(
       const secondSession = await api("/api/attendance/session", {
         studentAuthenticated: true,
       })
-      assert.equal(secondSession.payload.attendance.id, second.payload.attendance.id)
+      assert.equal(
+        secondSession.payload.attendance.id,
+        approvedSession.payload.attendance.id,
+      )
+      assert.equal(secondSession.payload.attendance.status, "present")
       assert.equal(secondSession.payload.secondCheckInRequest.status, "completed")
 
-      const secondCheckOut = await api("/api/attendance/check-out", {
+      const secondCheckOut = await api("/api/attendance", {
         method: "POST",
-        studentAuthenticated: true,
+        body: { registerNumber, attemptId: randomUUID() },
       })
       assert.equal(secondCheckOut.response.status, 200)
+      assert.equal(secondCheckOut.payload.attendance.status, "checked_out")
       assert.ok(secondCheckOut.payload.attendance.exitTime)
       const afterSecondCheckOut = await pool.query(
         `SELECT a.exit_time AS original_exit,s.exit_time AS second_exit
@@ -695,6 +1076,150 @@ describe(
         new Date(approvedOriginalExitTime).toISOString(),
       )
       assert.ok(afterSecondCheckOut.rows[0].second_exit)
+
+      const thirdAttemptId = randomUUID()
+      const thirdAttempt = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: thirdAttemptId },
+      })
+      assert.equal(thirdAttempt.response.status, 202)
+      const thirdRequestId = thirdAttempt.payload.secondCheckInRequest.id
+      assert.notEqual(thirdRequestId, approvedRequestId)
+      const thirdApprove = await api(
+        `/api/admin/second-check-in-requests/${thirdRequestId}/approve`,
+        { method: "POST", authenticated: true },
+      )
+      assert.equal(thirdApprove.response.status, 200)
+      const thirdApprovedSession = await api("/api/attendance/session", {
+        studentAuthenticated: true,
+      })
+      assert.equal(
+        thirdApprovedSession.payload.secondCheckInRequest.id,
+        thirdRequestId,
+      )
+      assert.equal(
+        thirdApprovedSession.payload.secondCheckInRequest.status,
+        "completed",
+      )
+      assert.equal(thirdApprovedSession.payload.attendance.status, "present")
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT COUNT(*)::int AS count FROM attendance_second_checkins WHERE student_id=$1",
+            [approvedStudentId],
+          )
+        ).rows[0].count,
+        2,
+      )
+      const thirdRecord = await pool.query(
+        `SELECT id,request_id,entry_time,exit_time
+         FROM attendance_second_checkins
+         WHERE request_id=$1`,
+        [thirdRequestId],
+      )
+      assert.equal(thirdRecord.rowCount, 1)
+      assert.equal(
+        Number(thirdRecord.rows[0].id),
+        Number(thirdApprovedSession.payload.attendance.id),
+      )
+      assert.ok(thirdRecord.rows[0].entry_time)
+      assert.equal(thirdRecord.rows[0].exit_time, null)
+      assert.notEqual(
+        Number(thirdRecord.rows[0].id),
+        Number(secondRecord.rows[0].id),
+      )
+      assert.equal(Number(thirdRecord.rows[0].request_id), thirdRequestId)
+      const replayThirdAttempt = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: thirdAttemptId },
+      })
+      assert.equal(replayThirdAttempt.response.status, 200)
+      assert.equal(
+        replayThirdAttempt.payload.secondCheckInRequest.id,
+        thirdRequestId,
+      )
+      assert.equal(
+        replayThirdAttempt.payload.attendance.status,
+        "already_checked_in",
+      )
+      assert.equal(
+        replayThirdAttempt.payload.secondCheckInRequest.status,
+        "completed",
+      )
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT status FROM second_checkin_requests WHERE id=$1",
+            [thirdRequestId],
+          )
+        ).rows[0].status,
+        "completed",
+      )
+      const reusedThirdApproval = await api(
+        "/api/attendance/second-check-in/complete",
+        { method: "POST", studentAuthenticated: true },
+      )
+      assert.equal(reusedThirdApproval.response.status, 409)
+      assert.equal(
+        reusedThirdApproval.payload.code,
+        "SECOND_CHECK_IN_ALREADY_USED",
+      )
+
+      const thirdCheckOut = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: randomUUID() },
+      })
+      assert.equal(thirdCheckOut.response.status, 200)
+      assert.equal(thirdCheckOut.payload.attendance.status, "checked_out")
+      assert.ok(thirdCheckOut.payload.attendance.exitTime)
+
+      const fourthAttemptId = randomUUID()
+      const fourthAttempt = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: fourthAttemptId },
+      })
+      assert.equal(fourthAttempt.response.status, 202)
+      const fourthRequestId = fourthAttempt.payload.secondCheckInRequest.id
+      assert.notEqual(fourthRequestId, thirdRequestId)
+      assert.notEqual(fourthRequestId, approvedRequestId)
+      const fourthApprove = await api(
+        `/api/admin/second-check-in-requests/${fourthRequestId}/approve`,
+        { method: "POST", authenticated: true },
+      )
+      assert.equal(fourthApprove.response.status, 200)
+      const fourthSession = await api("/api/attendance/session", {
+        studentAuthenticated: true,
+      })
+      assert.equal(fourthSession.payload.attendance.status, "present")
+      assert.equal(
+        fourthSession.payload.secondCheckInRequest.status,
+        "completed",
+      )
+      const allSameDayCheckins = await pool.query(
+        `SELECT request_id FROM attendance_second_checkins
+         WHERE student_id=$1 AND attendance_date=$2 ORDER BY id`,
+        [approvedStudentId, businessDate()],
+      )
+      assert.equal(allSameDayCheckins.rowCount, 3)
+      assert.deepEqual(
+        allSameDayCheckins.rows.map((row) => Number(row.request_id)),
+        [approvedRequestId, thirdRequestId, fourthRequestId],
+      )
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT COUNT(*)::int AS count FROM attendance WHERE student_id=$1 AND attendance_date=$2",
+            [approvedStudentId, businessDate()],
+          )
+        ).rows[0].count,
+        1,
+      )
+      const fourthCheckOut = await api("/api/attendance", {
+        method: "POST",
+        body: { registerNumber, attemptId: randomUUID() },
+      })
+      assert.equal(fourthCheckOut.response.status, 200)
+      assert.equal(fourthCheckOut.payload.attendance.status, "checked_out")
 
       const previousDate = businessDate(new Date(Date.now() - 24 * 60 * 60 * 1000))
       await pool.query(

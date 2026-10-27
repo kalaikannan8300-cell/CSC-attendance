@@ -165,6 +165,7 @@ type AttendanceMarkResponse = {
     exitTime: string | null
     status:
       | "entry_recorded"
+      | "checked_out"
       | "already_checked_in"
       | "already_completed"
       | "second_check_in_pending"
@@ -363,6 +364,11 @@ export const studentApi = {
       body: JSON.stringify(student),
     }),
 
+  remove: (id: number) =>
+    request<{ deleted: true; studentId: number }>(`/api/students/${id}`, {
+      method: "DELETE",
+    }),
+
   monthlySummary: (month: string) =>
     request<{ summaries: StudentMonthlySummary[] }>(
       `/api/admin/student-attendance-summary?month=${encodeURIComponent(month)}`,
@@ -448,6 +454,13 @@ export const reportApi = {
     downloadReport(
       `/api/admin/reports/monthly-attendance.xlsx?month=${encodeURIComponent(month)}`,
     ),
+  monthlyRegister: (month: string, course = "") => {
+    const params = new URLSearchParams({ month })
+    if (course) params.set("course", course)
+    return downloadReport(
+      `/api/admin/reports/monthly-register.xlsx?${params.toString()}`,
+    )
+  },
 }
 
 async function downloadReport(path: string): Promise<Blob> {
