@@ -384,6 +384,50 @@ export function buildMonthlyReportData({
     }
   }
 
+  const seenSessions = new Set()
+  const sessions = [...attendance]
+    .filter((row) => {
+      const date = dateString(row.attendance_date)
+      if (date < startDate || date > endDate) return false
+      const entryKey =
+        row.entry_time instanceof Date
+          ? row.entry_time.toISOString()
+          : String(row.entry_time ?? "")
+      const exitKey =
+        row.exit_time instanceof Date
+          ? row.exit_time.toISOString()
+          : String(row.exit_time ?? "")
+      const key = `${row.student_id ?? row.register_number}:${date}:${entryKey}:${exitKey}`
+      if (seenSessions.has(key)) return false
+      seenSessions.add(key)
+      return true
+    })
+    .sort((a, b) => {
+      const dateCompare = dateString(a.attendance_date).localeCompare(
+        dateString(b.attendance_date),
+      )
+      if (dateCompare !== 0) return dateCompare
+      const regCompare = String(a.register_number).localeCompare(
+        String(b.register_number),
+      )
+      if (regCompare !== 0) return regCompare
+      const timeA = a.entry_time ? new Date(a.entry_time).getTime() : NaN
+      const timeB = b.entry_time ? new Date(b.entry_time).getTime() : NaN
+      const sortA = Number.isFinite(timeA) ? timeA : Infinity
+      const sortB = Number.isFinite(timeB) ? timeB : Infinity
+      return sortA - sortB
+    })
+    .map((row) => ({
+      studentId: row.student_id,
+      registerNumber: row.register_number,
+      studentName: row.name,
+      course: row.course ?? "",
+      date: dateString(row.attendance_date),
+      entryTime: row.entry_time ?? null,
+      exitTime: row.exit_time ?? null,
+      status: row.exit_time ? "COMPLETED" : "PRESENT",
+    }))
+
   return {
     month,
     today,
@@ -391,6 +435,7 @@ export function buildMonthlyReportData({
     students: sortedStudents,
     dailyRows,
     summaryRows,
+    sessions,
     hasAttendance: dailyRows.length > 0,
   }
 }
@@ -513,6 +558,117 @@ export function buildMonthlyAttendanceRegister(report) {
     courses: courseNames,
     courseFilter: report.courseFilter ?? null,
     hasAttendance: dailyRows.some((row) => row.present > 0),
+  }
+}
+
+export function buildDailyInOutRegister(report) {
+  const { startDate, endDate } = validateReportMonth(report.month)
+  const dayCount = Number(endDate.slice(-2))
+  const sourceStudents = report.students ?? [
+    ...new Map(
+      (report.summaryRows ?? []).map((row) => [
+        row.registerNumber,
+        {
+          register_number: row.registerNumber,
+          name: row.studentName,
+          course: row.course ?? "",
+        },
+      ]),
+    ).values(),
+  ]
+  const roster = [...sourceStudents].sort((a, b) =>
+    String(a.register_number).localeCompare(String(b.register_number)),
+  )
+  const uniqueRoster = []
+  const seenRoster = new Set()
+  for (const student of roster) {
+    const key = String(student.register_number).toUpperCase()
+    if (seenRoster.has(key)) continue
+    seenRoster.add(key)
+    uniqueRoster.push(student)
+  }
+
+  const rawSessions = report.sessions ?? report.dailyRows ?? []
+  const sessionsByStudentDate = new Map()
+  const maxSessionsByDate = new Map()
+
+  for (const session of rawSessions) {
+    const date = dateString(session.date ?? session.attendance_date)
+    if (date < startDate || date > endDate) continue
+    const regKey = String(
+      session.registerNumber ?? session.register_number ?? "",
+    ).toUpperCase()
+    if (!regKey) continue
+    const key = `${regKey}:${date}`
+    if (!sessionsByStudentDate.has(key)) sessionsByStudentDate.set(key, [])
+    sessionsByStudentDate.get(key).push({
+      entryTime: session.entryTime ?? session.entry_time ?? null,
+      exitTime: session.exitTime ?? session.exit_time ?? null,
+      status:
+        session.status ??
+        (session.exitTime || session.exit_time ? "COMPLETED" : "PRESENT"),
+    })
+  }
+
+  for (const [key, list] of sessionsByStudentDate.entries()) {
+    list.sort((a, b) => {
+      const timeA = a.entryTime ? new Date(a.entryTime).getTime() : NaN
+      const timeB = b.entryTime ? new Date(b.entryTime).getTime() : NaN
+      const sortA = Number.isFinite(timeA) ? timeA : Infinity
+      const sortB = Number.isFinite(timeB) ? timeB : Infinity
+      return sortA - sortB
+    })
+    const date = key.slice(key.lastIndexOf(":") + 1)
+    maxSessionsByDate.set(
+      date,
+      Math.max(maxSessionsByDate.get(date) ?? 1, list.length),
+    )
+  }
+
+  const days = Array.from({ length: dayCount }, (_, index) => {
+    const dayNumber = String(index + 1).padStart(2, "0")
+    const date = `${report.month}-${dayNumber}`
+    return {
+      dayNumber,
+      date,
+      sessionSlots: Math.max(1, maxSessionsByDate.get(date) ?? 1),
+    }
+  })
+
+  const students = uniqueRoster.map((student, index) => {
+    const regKey = String(student.register_number).toUpperCase()
+    const sessionsByDate = {}
+    for (const day of days) {
+      const list = sessionsByStudentDate.get(`${regKey}:${day.date}`) ?? []
+      if (list.length) sessionsByDate[day.date] = list
+    }
+    return {
+      serialNumber: index + 1,
+      registerNumber: student.register_number,
+      name: student.name,
+      course: student.course ?? "",
+      sessionsByDate,
+    }
+  })
+
+  const courses = [
+    ...new Set(
+      uniqueRoster
+        .map((student) => String(student.course ?? "").trim())
+        .filter(Boolean),
+    ),
+  ].sort((a, b) => a.localeCompare(b))
+
+  return {
+    month: report.month,
+    startDate,
+    endDate,
+    dayCount,
+    days,
+    students,
+    courses,
+    courseFilter: report.courseFilter ?? null,
+    totalTimeColumns: days.reduce((sum, day) => sum + day.sessionSlots * 2, 0),
   }
 }
 
@@ -718,6 +874,136 @@ function zipFiles(files) {
   end.writeUInt32LE(offset, 16)
   end.writeUInt16LE(0, 20)
   return Buffer.concat([...localParts, centralDirectory, end])
+}
+
+const REGISTER_IN_OUT_STYLES = {
+  title: 1,
+  meta: 17,
+  idHeader: 3,
+  dateHeader: 14,
+  inSubHeader: 15,
+  outSubHeader: 16,
+  leftCell: 4,
+  centerCell: 5,
+}
+
+const MONTHLY_IN_OUT_STYLES = {
+  title: 3,
+  meta: 10,
+  idHeader: 4,
+  dateHeader: 7,
+  inSubHeader: 8,
+  outSubHeader: 9,
+  leftCell: 5,
+  centerCell: 6,
+}
+
+function buildDailyInOutRegisterWorksheet(report, styles = REGISTER_IN_OUT_STYLES) {
+  const inOutRegister = buildDailyInOutRegister(report)
+  const monthName = new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    timeZone: "UTC",
+  }).format(new Date(`${inOutRegister.month}-01T00:00:00Z`))
+  const year = inOutRegister.month.slice(0, 4)
+  const inOutTotalColumns = 3 + inOutRegister.totalTimeColumns
+  const inOutLastColumn = columnName(inOutTotalColumns - 1)
+  const inOutDateHeaderCells = [
+    { value: "S.No.", style: styles.idHeader },
+    { value: "Register Number", style: styles.idHeader },
+    { value: "Student Name", style: styles.idHeader },
+  ]
+  const inOutSubHeaderCells = [
+    { value: "", style: styles.idHeader },
+    { value: "", style: styles.idHeader },
+    { value: "", style: styles.idHeader },
+  ]
+  const inOutMerges = [
+    `A1:${inOutLastColumn}1`,
+    `A2:${inOutLastColumn}2`,
+    "A3:A4",
+    "B3:B4",
+    "C3:C4",
+  ]
+  const inOutWidths = [7, 18, 28]
+  let inOutColCursor = 3
+  for (const day of inOutRegister.days) {
+    const startCol = columnName(inOutColCursor)
+    const endCol = columnName(inOutColCursor + day.sessionSlots * 2 - 1)
+    inOutMerges.push(`${startCol}3:${endCol}3`)
+    inOutDateHeaderCells.push({ value: day.dayNumber, style: styles.dateHeader })
+    for (let pad = 1; pad < day.sessionSlots * 2; pad += 1) {
+      inOutDateHeaderCells.push({ value: "", style: styles.dateHeader })
+    }
+    for (let slot = 1; slot <= day.sessionSlots; slot += 1) {
+      inOutSubHeaderCells.push(
+        {
+          value: day.sessionSlots > 1 ? `Session ${slot} In-Time` : "In-Time",
+          style: styles.inSubHeader,
+        },
+        {
+          value: day.sessionSlots > 1 ? `Session ${slot} Out-Time` : "Out-Time",
+          style: styles.outSubHeader,
+        },
+      )
+      const colWidth = day.sessionSlots > 1 ? 14 : 12
+      inOutWidths.push(colWidth, colWidth)
+    }
+    inOutColCursor += day.sessionSlots * 2
+  }
+  const inOutCourseLabel =
+    inOutRegister.courseFilter || inOutRegister.courses.join(", ") || "All courses"
+  const titleCells = Array.from({ length: inOutTotalColumns }, (_, index) => ({
+    value:
+      index === 0
+        ? `CSC COMPUTER SOFTWARE COLLEGE - DAILY IN-OUT REGISTER — ${monthName} ${year}`
+        : "",
+    style: styles.title,
+  }))
+  const metaCells = Array.from({ length: inOutTotalColumns }, (_, index) => ({
+    value:
+      index === 0
+        ? `Month / Year: ${monthName} ${year} | Course / Batch: ${inOutCourseLabel} | Timezone: IST (12-hour AM/PM) | Active session = In-Time shown, Out-Time blank`
+        : "",
+    style: styles.meta,
+  }))
+  const inOutRows = [
+    { cells: titleCells, height: 27 },
+    { cells: metaCells, height: 20 },
+    { cells: inOutDateHeaderCells, height: 24 },
+    { cells: inOutSubHeaderCells, height: 32 },
+  ]
+  for (const student of inOutRegister.students) {
+    const cells = [
+      { value: student.serialNumber, style: styles.centerCell },
+      { value: student.registerNumber, style: styles.leftCell },
+      { value: student.name, style: styles.leftCell },
+    ]
+    for (const day of inOutRegister.days) {
+      const daySessions = student.sessionsByDate[day.date] ?? []
+      for (let slot = 0; slot < day.sessionSlots; slot += 1) {
+        const session = daySessions[slot]
+        cells.push(
+          {
+            value: session ? formatIndiaTime12Hour(session.entryTime) : "",
+            style: styles.centerCell,
+          },
+          {
+            value: session ? formatIndiaTime12Hour(session.exitTime) : "",
+            style: styles.centerCell,
+          },
+        )
+      }
+    }
+    inOutRows.push({ cells })
+  }
+  return registerWorksheetXml({
+    rows: inOutRows,
+    widths: inOutWidths,
+    freezeColumns: 3,
+    freezeRows: 4,
+    filterHeaderRow: 4,
+    merges: inOutMerges,
+  })
 }
 
 export function createMonthlyAttendanceRegisterWorkbook(report) {
@@ -948,13 +1234,17 @@ export function createMonthlyAttendanceRegisterWorkbook(report) {
     freezeRows: 1,
     filterHeaderRow: 1,
   })
+  const inOutWorksheet = buildDailyInOutRegisterWorksheet(
+    report,
+    REGISTER_IN_OUT_STYLES,
+  )
   const workbookStyles =
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><fonts count="4"><font><sz val="10"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="10"/><name val="Calibri"/></font><font><b/><color rgb="FF234333"/><sz val="15"/><name val="Calibri"/></font><font><b/><color rgb="FF234333"/><sz val="10"/><name val="Calibri"/></font></fonts><fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF315C46"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE5F2E8"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF9E6E3"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF3D6"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFD4DDD7"/></left><right style="thin"><color rgb="FFD4DDD7"/></right><top style="thin"><color rgb="FFD4DDD7"/></top><bottom style="thin"><color rgb="FFD4DDD7"/></bottom><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="14"><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="10" fontId="3" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><fonts count="4"><font><sz val="10"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="10"/><name val="Calibri"/></font><font><b/><color rgb="FF234333"/><sz val="15"/><name val="Calibri"/></font><font><b/><color rgb="FF234333"/><sz val="10"/><name val="Calibri"/></font></fonts><fills count="9"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF315C46"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE5F2E8"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF9E6E3"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF3D6"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDCEBE0"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF426D57"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF4F7F5"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFD4DDD7"/></left><right style="thin"><color rgb="FFD4DDD7"/></right><top style="thin"><color rgb="FFD4DDD7"/></top><bottom style="thin"><color rgb="FFD4DDD7"/></bottom><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="18"><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="10" fontId="3" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="3" fillId="8" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`
 
   return zipFiles([
     [
       "[Content_Types].xml",
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`,
     ],
     [
       "_rels/.rels",
@@ -966,15 +1256,16 @@ export function createMonthlyAttendanceRegisterWorkbook(report) {
     ],
     [
       "xl/workbook.xml",
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets><sheet name="Monthly Attendance Register" sheetId="1" r:id="rId1"/><sheet name="Attendance Data" sheetId="2" r:id="rId2"/></sheets><definedNames><definedName name="_xlnm.Print_Titles" localSheetId="0">'Monthly Attendance Register'!$1:$9</definedName><definedName name="_xlnm.Print_Titles" localSheetId="1">'Attendance Data'!$1:$1</definedName></definedNames><calcPr calcId="191029" fullCalcOnLoad="1" forceFullCalc="1"/></workbook>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets><sheet name="Monthly Attendance Register" sheetId="1" r:id="rId1"/><sheet name="Attendance Data" sheetId="2" r:id="rId2"/><sheet name="DAILY IN-OUT REGISTER" sheetId="3" r:id="rId3"/></sheets><definedNames><definedName name="_xlnm.Print_Titles" localSheetId="0">'Monthly Attendance Register'!$1:$9</definedName><definedName name="_xlnm.Print_Titles" localSheetId="1">'Attendance Data'!$1:$1</definedName><definedName name="_xlnm.Print_Titles" localSheetId="2">'DAILY IN-OUT REGISTER'!$1:$4</definedName></definedNames><calcPr calcId="191029" fullCalcOnLoad="1" forceFullCalc="1"/></workbook>`,
     ],
     [
       "xl/_rels/workbook.xml.rels",
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`,
     ],
     ["xl/styles.xml", workbookStyles],
     ["xl/worksheets/sheet1.xml", gridWorksheet],
     ["xl/worksheets/sheet2.xml", dataWorksheet],
+    ["xl/worksheets/sheet3.xml", inOutWorksheet],
   ])
 }
 
@@ -1012,11 +1303,15 @@ export function createMonthlyAttendanceWorkbook(report) {
     widths: [19, 28, 24, 14, 12, 12, 12, 20, 44],
     dateColumns: new Set([3]),
   })
+  const inOutSheet = buildDailyInOutRegisterWorksheet(
+    report,
+    MONTHLY_IN_OUT_STYLES,
+  )
 
   return zipFiles([
     [
       "[Content_Types].xml",
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`,
     ],
     [
       "_rels/.rels",
@@ -1028,18 +1323,19 @@ export function createMonthlyAttendanceWorkbook(report) {
     ],
     [
       "xl/workbook.xml",
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><fileVersion appName="xl"/><workbookPr/><bookViews><workbookView/></bookViews><sheets><sheet name="Daily Attendance" sheetId="1" r:id="rId1"/><sheet name="Monthly Summary" sheetId="2" r:id="rId2"/></sheets><calcPr calcId="191029"/></workbook>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><fileVersion appName="xl"/><workbookPr/><bookViews><workbookView/></bookViews><sheets><sheet name="Daily Attendance" sheetId="1" r:id="rId1"/><sheet name="Monthly Summary" sheetId="2" r:id="rId2"/><sheet name="DAILY IN-OUT REGISTER" sheetId="3" r:id="rId3"/></sheets><definedNames><definedName name="_xlnm.Print_Titles" localSheetId="2">'DAILY IN-OUT REGISTER'!$1:$4</definedName></definedNames><calcPr calcId="191029"/></workbook>`,
     ],
     [
       "xl/_rels/workbook.xml.rels",
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`,
     ],
     [
       "xl/styles.xml",
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF315C46"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><fonts count="4"><font><sz val="11"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Calibri"/></font><font><b/><color rgb="FF234333"/><sz val="15"/><name val="Calibri"/></font><font><b/><color rgb="FF234333"/><sz val="10"/><name val="Calibri"/></font></fonts><fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF315C46"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDCEBE0"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF426D57"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF4F7F5"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFD4DDD7"/></left><right style="thin"><color rgb="FFD4DDD7"/></right><top style="thin"><color rgb="FFD4DDD7"/></top><bottom style="thin"><color rgb="FFD4DDD7"/></bottom><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="11"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="3" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
     ],
     ["xl/worksheets/sheet1.xml", dailySheet],
     ["xl/worksheets/sheet2.xml", summarySheet],
+    ["xl/worksheets/sheet3.xml", inOutSheet],
   ])
 }
 
@@ -1148,6 +1444,21 @@ export function formatIndiaTime(value) {
     second: "2-digit",
     hourCycle: "h23",
   }).format(date)
+}
+
+export function formatIndiaTime12Hour(value) {
+  if (value === null || value === undefined || value === "") return ""
+  const date = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(date.getTime())) return ""
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  })
+    .format(date)
+    .replace(/\u202f|\u00a0/g, " ")
+    .toUpperCase()
 }
 
 export const monthlyReportHeaders = {

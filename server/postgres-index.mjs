@@ -1614,7 +1614,12 @@ export function createPostgresApiServer({
         const { month } = validateReportMonth(
           url.searchParams.get("month") ?? "",
         )
-        const report = await loadMonthlyAttendanceReport(pool, month)
+        const report = await loadMonthlyAttendanceReport(
+          pool,
+          month,
+          null,
+          true,
+        )
         const workbook = createMonthlyAttendanceWorkbook(report)
         res.writeHead(200, {
           "Content-Type":

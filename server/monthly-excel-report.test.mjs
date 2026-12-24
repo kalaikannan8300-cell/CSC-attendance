@@ -3,12 +3,14 @@ import { inflateRawSync } from "node:zlib"
 import { test } from "node:test"
 
 import {
+  buildDailyInOutRegister,
   buildMonthlyAttendanceRegister,
   buildMonthlyReportData,
   createDailyAttendanceWorkbook,
   createMonthlyAttendanceRegisterWorkbook,
   createMonthlyAttendanceWorkbook,
   createMonthEndAttendanceWorkbook,
+  formatIndiaTime12Hour,
   mergeApprovedSecondCheckins,
   monthlyReportHeaders,
   validateReportDate,
@@ -175,6 +177,7 @@ test("monthly register includes only approved later sessions and deduplicates ea
   assert.deepEqual(readSheetNames(workbookXml), [
     "Monthly Attendance Register",
     "Attendance Data",
+    "DAILY IN-OUT REGISTER",
   ])
   assert.deepEqual(readInlineRow(registerSheet, 9), [
     "Register Number",
@@ -534,6 +537,12 @@ test("monthly export marks class closure LEAVE and keeps attendance present on a
   assert.ok(monthlyReportHeaders.summary.includes("Attendance Status"))
 
   const workbook = createMonthlyAttendanceWorkbook(report)
+  const workbookXml = readZipTextFile(workbook, "xl/workbook.xml")
+  assert.deepEqual(readSheetNames(workbookXml), [
+    "Daily Attendance",
+    "Monthly Summary",
+    "DAILY IN-OUT REGISTER",
+  ])
   const summarySheet = readZipTextFile(
     workbook,
     "xl/worksheets/sheet2.xml",
@@ -542,6 +551,16 @@ test("monthly export marks class closure LEAVE and keeps attendance present on a
   assert.match(summarySheet, />LEAVE</)
   assert.match(summarySheet, /Class closed/)
   assert.match(summarySheet, /Staff\/Admin leave/)
+  const inOutSheet = readZipTextFile(
+    workbook,
+    "xl/worksheets/sheet3.xml",
+  )
+  assert.match(inOutSheet, /<mergeCell ref="D3:E3"\/>/)
+  assert.equal(readCellText(inOutSheet, "A3"), "S.No.")
+  assert.equal(readCellText(inOutSheet, "B3"), "Register Number")
+  assert.equal(readCellText(inOutSheet, "C3"), "Student Name")
+  assert.equal(readCellText(inOutSheet, "D4"), "In-Time")
+  assert.equal(readCellText(inOutSheet, "E4"), "Out-Time")
 })
 
 test("future dates are not marked absent and duplicate daily attendance is exported once", () => {
@@ -577,4 +596,233 @@ test("future dates are not marked absent and duplicate daily attendance is expor
       .filter((row) => row.date !== "2026-11-02")
       .every((row) => row.status === "UPCOMING"),
   )
+})
+
+function readCellText(worksheet, reference) {
+  const inlineMatch = worksheet.match(
+    new RegExp(`<c r="${reference}"[^>]*t="inlineStr"><is><t[^>]*>(.*?)</t></is></c>`),
+  )
+  if (inlineMatch) return inlineMatch[1]
+  const valueMatch = worksheet.match(
+    new RegExp(`<c r="${reference}"[^>]*><v>(.*?)</v></c>`),
+  )
+  if (valueMatch) return valueMatch[1]
+  return ""
+}
+
+test("formatIndiaTime12Hour formats IST timestamps in 12-hour AM/PM and leaves missing values blank", () => {
+  assert.equal(formatIndiaTime12Hour("2026-12-01T03:30:00.000Z"), "09:00 AM")
+  assert.equal(formatIndiaTime12Hour("2026-12-01T06:45:00.000Z"), "12:15 PM")
+  assert.equal(formatIndiaTime12Hour("2026-12-01T13:05:00.000Z"), "06:35 PM")
+  assert.equal(formatIndiaTime12Hour(null), "")
+  assert.equal(formatIndiaTime12Hour(undefined), "")
+  assert.equal(formatIndiaTime12Hour(""), "")
+})
+
+test("DAILY IN-OUT REGISTER dynamically generates 28, 29, 30, and 31 merged date groups in one worksheet", () => {
+  const cases = [
+    ["2025-02", "2025-02-28", 28, 56, "D3:E3", "BF3:BG3"],
+    ["2028-02", "2028-02-29", 29, 58, "D3:E3", "BH3:BI3"],
+    ["2027-04", "2027-04-30", 30, 60, "D3:E3", "BJ3:BK3"],
+    ["2026-12", "2026-12-31", 31, 62, "D3:E3", "BL3:BM3"],
+  ]
+
+  for (const [month, today, expectedDays, expectedTimeCols, firstMerge, lastMerge] of cases) {
+    const report = buildMonthlyReportData({
+      month,
+      today,
+      students: [
+        {
+          id: 1,
+          register_number: "TEST001",
+          name: "Test Student",
+          course: "Sample Course",
+          active: true,
+          created_at: "2020-01-01T00:00:00.000Z",
+        },
+      ],
+      attendance: [],
+      events: [],
+      approvedLeaves: [],
+      workingDays: [1, 2, 3, 4, 5],
+    })
+
+    const register = buildDailyInOutRegister(report)
+    assert.equal(register.dayCount, expectedDays)
+    assert.equal(register.totalTimeColumns, expectedTimeCols)
+
+    const workbook = createMonthlyAttendanceRegisterWorkbook(report)
+    const workbookXml = readZipTextFile(workbook, "xl/workbook.xml")
+    assert.deepEqual(readSheetNames(workbookXml), [
+      "Monthly Attendance Register",
+      "Attendance Data",
+      "DAILY IN-OUT REGISTER",
+    ])
+    const sheet3 = readZipTextFile(workbook, "xl/worksheets/sheet3.xml")
+    assert.match(sheet3, new RegExp(`<mergeCell ref="${firstMerge}"/>`))
+    assert.match(sheet3, new RegExp(`<mergeCell ref="${lastMerge}"/>`))
+    assert.match(sheet3, /<mergeCell ref="A3:A4"\/>/)
+    assert.match(sheet3, /<mergeCell ref="B3:B4"\/>/)
+    assert.match(sheet3, /<mergeCell ref="C3:C4"\/>/)
+    assert.equal(readCellText(sheet3, "A3"), "S.No.")
+    assert.equal(readCellText(sheet3, "B3"), "Register Number")
+    assert.equal(readCellText(sheet3, "C3"), "Student Name")
+    assert.equal(readCellText(sheet3, "D3"), "01")
+    assert.equal(readCellText(sheet3, "D4"), "In-Time")
+    assert.equal(readCellText(sheet3, "E4"), "Out-Time")
+    assert.equal(readCellText(sheet3, "F3"), "02")
+    assert.equal(readCellText(sheet3, "F4"), "In-Time")
+    assert.equal(readCellText(sheet3, "G4"), "Out-Time")
+    assert.match(sheet3, /xSplit="3" ySplit="4"/)
+    assert.match(sheet3, /orientation="landscape" fitToWidth="1"/)
+    assert.match(sheet3, /autoFilter ref="A4:/)
+    assert.match(workbookXml, /DAILY IN-OUT REGISTER'!\$1:\$4/)
+  }
+})
+
+test("DAILY IN-OUT REGISTER keeps one row per student, preserves multiple approved sessions, handles active sessions, and excludes rejected/pending requests", () => {
+  const attendance = [
+    {
+      student_id: 1,
+      register_number: "TEST001",
+      name: "Test Student One",
+      course: "Course A",
+      attendance_date: "2026-12-01",
+      entry_time: "2026-12-01T03:30:00.000Z", // 09:00 AM IST
+      exit_time: "2026-12-01T05:30:00.000Z", // 11:00 AM IST
+      status: "completed",
+    },
+    {
+      student_id: 2,
+      register_number: "TEST002",
+      name: "Test Student Two",
+      course: "Course A",
+      attendance_date: "2026-12-01",
+      entry_time: "2026-12-01T04:00:00.000Z", // 09:30 AM IST (active)
+      exit_time: null,
+      status: "present",
+    },
+    {
+      student_id: 1,
+      register_number: "TEST001",
+      name: "Test Student One",
+      course: "Course A",
+      attendance_date: "2026-12-02",
+      entry_time: "2026-12-02T03:45:00.000Z", // 09:15 AM IST
+      exit_time: "2026-12-02T06:30:00.000Z", // 12:00 PM IST
+      status: "completed",
+    },
+  ]
+
+  const merged = mergeApprovedSecondCheckins(attendance, [
+    {
+      student_id: 1,
+      register_number: "TEST001",
+      name: "Test Student One",
+      course: "Course A",
+      attendance_date: "2026-12-01",
+      entry_time: "2026-12-01T08:30:00.000Z", // 02:00 PM IST
+      exit_time: "2026-12-01T10:30:00.000Z", // 04:00 PM IST
+      approval_status: "completed",
+    },
+    {
+      student_id: 1,
+      register_number: "TEST001",
+      name: "Test Student One",
+      course: "Course A",
+      attendance_date: "2026-12-01",
+      entry_time: "2026-12-01T11:00:00.000Z", // must be excluded
+      exit_time: "2026-12-01T12:00:00.000Z",
+      approval_status: "pending",
+    },
+    {
+      student_id: 2,
+      register_number: "TEST002",
+      name: "Test Student Two",
+      course: "Course A",
+      attendance_date: "2026-12-02",
+      entry_time: "2026-12-02T08:00:00.000Z", // must be excluded
+      exit_time: "2026-12-02T09:00:00.000Z",
+      approval_status: "rejected",
+    },
+  ])
+
+  const report = buildMonthlyReportData({
+    month: "2026-12",
+    today: "2026-12-31",
+    students: [
+      {
+        id: 2,
+        register_number: "TEST002",
+        name: "Test Student Two",
+        course: "Course A",
+        active: true,
+        created_at: "2020-01-01T00:00:00.000Z",
+      },
+      {
+        id: 1,
+        register_number: "TEST001",
+        name: "Test Student One",
+        course: "Course A",
+        active: true,
+        created_at: "2020-01-01T00:00:00.000Z",
+      },
+    ],
+    attendance: merged,
+    events: [],
+    approvedLeaves: [],
+    workingDays: [1, 2, 3, 4, 5],
+  })
+
+  const workbook = createMonthlyAttendanceRegisterWorkbook(report)
+  const sheet3 = readZipTextFile(workbook, "xl/worksheets/sheet3.xml")
+
+  // Title includes selected month and year
+  assert.match(sheet3, /DAILY IN-OUT REGISTER — December 2026/)
+  // Date 01 has 2 sessions => merged across 4 columns (D3:G3)
+  assert.match(sheet3, /<mergeCell ref="D3:G3"\/>/)
+  assert.equal(readCellText(sheet3, "D3"), "01")
+  assert.equal(readCellText(sheet3, "D4"), "Session 1 In-Time")
+  assert.equal(readCellText(sheet3, "E4"), "Session 1 Out-Time")
+  assert.equal(readCellText(sheet3, "F4"), "Session 2 In-Time")
+  assert.equal(readCellText(sheet3, "G4"), "Session 2 Out-Time")
+
+  // Date 02 has only 1 session => stays 2 columns (H3:I3)
+  assert.match(sheet3, /<mergeCell ref="H3:I3"\/>/)
+  assert.equal(readCellText(sheet3, "H3"), "02")
+  assert.equal(readCellText(sheet3, "H4"), "In-Time")
+  assert.equal(readCellText(sheet3, "I4"), "Out-Time")
+
+  // Exactly two student rows (rows 5 and 6) — no duplicate student rows
+  assert.equal(readCellText(sheet3, "A5"), "1")
+  assert.equal(readCellText(sheet3, "B5"), "TEST001")
+  assert.equal(readCellText(sheet3, "C5"), "Test Student One")
+  assert.equal(readCellText(sheet3, "A6"), "2")
+  assert.equal(readCellText(sheet3, "B6"), "TEST002")
+  assert.equal(readCellText(sheet3, "C6"), "Test Student Two")
+  assert.doesNotMatch(sheet3, /<row r="7"/)
+
+  // Student 1, Date 01: both sessions preserved cleanly and separately
+  assert.equal(readCellText(sheet3, "D5"), "09:00 AM")
+  assert.equal(readCellText(sheet3, "E5"), "11:00 AM")
+  assert.equal(readCellText(sheet3, "F5"), "02:00 PM")
+  assert.equal(readCellText(sheet3, "G5"), "04:00 PM")
+  // Student 1, Date 02: single session
+  assert.equal(readCellText(sheet3, "H5"), "09:15 AM")
+  assert.equal(readCellText(sheet3, "I5"), "12:00 PM")
+  // Student 1, Date 03: no attendance -> blank
+  assert.equal(readCellText(sheet3, "J5"), "")
+  assert.equal(readCellText(sheet3, "K5"), "")
+
+  // Student 2, Date 01: active session has In-Time, Out-Time blank, Session 2 blank
+  assert.equal(readCellText(sheet3, "D6"), "09:30 AM")
+  assert.equal(readCellText(sheet3, "E6"), "")
+  assert.equal(readCellText(sheet3, "F6"), "")
+  assert.equal(readCellText(sheet3, "G6"), "")
+  // Student 2, Date 02: rejected request excluded -> blank
+  assert.equal(readCellText(sheet3, "H6"), "")
+  assert.equal(readCellText(sheet3, "I6"), "")
+
+  // Monthly Attendance Register (Sheet 1) still counts Student 1 Date 01 as 1 present day (not 2)
+  assert.equal(report.dailyRows.filter((row) => row.registerNumber === "TEST001" && row.date === "2026-12-01").length, 1)
 })
