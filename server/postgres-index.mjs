@@ -23,6 +23,7 @@ import {
   createDailyAttendanceWorkbook,
   createMonthlyAttendanceRegisterWorkbook,
   createMonthlyAttendanceWorkbook,
+  createMonthlyInOutWorkbook,
   createMonthEndAttendanceWorkbook,
   mergeApprovedSecondCheckins,
   validateReportDate,
@@ -1029,7 +1030,8 @@ async function loadMonthlyAttendanceReport(
         [course],
       ),
       pool.query(
-        `SELECT a.student_id,s.register_number,s.name,s.course,
+        `SELECT a.id AS session_id,'primary' AS session_source,
+                a.student_id,s.register_number,s.name,s.course,
                 a.attendance_date,a.entry_time,a.exit_time,a.status
          FROM attendance a JOIN students s ON s.id=a.student_id
          WHERE a.attendance_date >= $1::date AND a.attendance_date <= $2::date
@@ -1038,7 +1040,8 @@ async function loadMonthlyAttendanceReport(
       ),
       includeApprovedSecondCheckins
         ? pool.query(
-            `SELECT sc.student_id,s.register_number,s.name,s.course,
+            `SELECT sc.id AS session_id,'second' AS session_source,
+                sc.student_id,s.register_number,s.name,s.course,
                 sc.attendance_date,sc.entry_time,sc.exit_time,
                 request.status AS approval_status
          FROM attendance_second_checkins sc
@@ -1650,6 +1653,31 @@ export function createPostgresApiServer({
           "Content-Type":
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
           "Content-Disposition": `attachment; filename="CSC_Monthly_Attendance_Register_${month}.xlsx"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        })
+        return res.end(workbook)
+      }
+
+      if (
+        req.method === "GET" &&
+        url.pathname === "/api/admin/reports/monthly-in-out.xlsx"
+      ) {
+        const { month } = validateReportMonth(
+          url.searchParams.get("month") ?? "",
+        )
+        const course = url.searchParams.get("course")?.trim() || null
+        const report = await loadMonthlyAttendanceReport(
+          pool,
+          month,
+          course,
+          true,
+        )
+        const workbook = createMonthlyInOutWorkbook(report)
+        res.writeHead(200, {
+          "Content-Type":
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "Content-Disposition": `attachment; filename="CSC_Daily_In_Out_Register_${month}.xlsx"`,
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
         })

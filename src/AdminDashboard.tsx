@@ -768,7 +768,7 @@ function AttendanceManagement() {
   const [error, setError] = useState("")
   const [reportError, setReportError] = useState("")
   const [exportingReport, setExportingReport] = useState<
-    "daily" | "register" | null
+    "daily" | "register" | "in-out" | null
   >(null)
   const [processingId, setProcessingId] = useState<number | null>(null)
   const refreshSequence = useRef(0)
@@ -966,7 +966,7 @@ function AttendanceManagement() {
   }
 
   const downloadReport = async (
-    kind: "daily" | "register",
+    kind: "daily" | "register" | "in-out",
   ) => {
     setExportingReport(kind)
     setReportError("")
@@ -974,11 +974,15 @@ function AttendanceManagement() {
       const workbook =
         kind === "daily"
           ? await reportApi.dailyAttendance(date)
-          : await reportApi.monthlyRegister(reportMonth, reportCourse)
+          : kind === "in-out"
+            ? await reportApi.monthlyInOut(reportMonth, reportCourse)
+            : await reportApi.monthlyRegister(reportMonth, reportCourse)
       const filename =
         kind === "daily"
           ? `CSC_Daily_Attendance_${date}.xlsx`
-          : `CSC_Monthly_Attendance_Register_${reportMonth}.xlsx`
+          : kind === "in-out"
+            ? `CSC_Daily_In_Out_Register_${reportMonth}.xlsx`
+            : `CSC_Monthly_Attendance_Register_${reportMonth}.xlsx`
       const objectUrl = URL.createObjectURL(workbook)
       const link = document.createElement("a")
       link.href = objectUrl
@@ -1061,6 +1065,15 @@ function AttendanceManagement() {
             {exportingReport === "register"
               ? "Preparing attendance register..."
               : "Monthly Attendance Excel"}
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => void downloadReport("in-out")}
+            disabled={!reportMonth || exportingReport !== null}
+          >
+            {exportingReport === "in-out"
+              ? "Preparing In-Time / Out-Time Excel..."
+              : "Monthly In-Time / Out-Time Excel"}
           </Button>
           <Button
             variant="secondary"

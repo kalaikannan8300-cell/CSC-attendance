@@ -543,6 +543,30 @@ test("monthly register Excel API encodes the selected month and course", async (
   assert.equal(requestOptions.headers["X-Requested-With"], "CSCAttendance")
 })
 
+test("monthly In-Time / Out-Time Excel API encodes the selected month and course", async () => {
+  let requestUrl
+  let requestOptions
+  globalThis.fetch = async (url, options) => {
+    requestUrl = url
+    requestOptions = options
+    return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+      status: 200,
+      headers: {
+        "Content-Type":
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      },
+    })
+  }
+
+  await reportApi.monthlyInOut("2026-12", "Office Automation & Tally")
+  assert.equal(
+    requestUrl,
+    "/api/admin/reports/monthly-in-out.xlsx?month=2026-12&course=Office+Automation+%26+Tally",
+  )
+  assert.equal(requestOptions.credentials, "same-origin")
+  assert.equal(requestOptions.headers["X-Requested-With"], "CSCAttendance")
+})
+
 test("daily and month-end Excel APIs request authenticated same-origin workbooks", async () => {
   const requests = []
   globalThis.fetch = async (url, options) => {
