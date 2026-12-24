@@ -966,7 +966,7 @@ function AttendanceManagement() {
   }
 
   const downloadReport = async (
-    kind: "daily" | "register" | "in-out",
+    kind: "daily" | "register",
   ) => {
     setExportingReport(kind)
     setReportError("")
@@ -974,15 +974,11 @@ function AttendanceManagement() {
       const workbook =
         kind === "daily"
           ? await reportApi.dailyAttendance(date)
-          : kind === "in-out"
-            ? await reportApi.monthlyInOut(reportMonth, reportCourse)
-            : await reportApi.monthlyRegister(reportMonth, reportCourse)
+          : await reportApi.monthlyRegister(reportMonth, reportCourse)
       const filename =
         kind === "daily"
           ? `CSC_Daily_Attendance_${date}.xlsx`
-          : kind === "in-out"
-            ? `CSC_Daily_In_Out_Register_${reportMonth}.xlsx`
-            : `CSC_Monthly_Attendance_Register_${reportMonth}.xlsx`
+          : `CSC_Monthly_Attendance_Register_${reportMonth}.xlsx`
       const objectUrl = URL.createObjectURL(workbook)
       const link = document.createElement("a")
       link.href = objectUrl
@@ -996,6 +992,41 @@ function AttendanceManagement() {
         exportError instanceof Error
           ? exportError.message
           : "Unable to download the attendance report.",
+      )
+    } finally {
+      setExportingReport(null)
+    }
+  }
+
+  const downloadMonthlyInOutReport = async () => {
+    if (!reportMonth) return
+    setExportingReport("in-out")
+    setReportError("")
+    try {
+      const workbook = await reportApi.monthlyInOut(reportMonth, reportCourse)
+      const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(reportMonth)
+      const monthName = match
+        ? new Intl.DateTimeFormat("en-US", {
+            month: "long",
+            timeZone: "UTC",
+          }).format(new Date(`${reportMonth}-01T00:00:00Z`))
+        : reportMonth
+      const filename = match
+        ? `CSC_Daily_In_Out_Register_${monthName}_${match[1]}.xlsx`
+        : `CSC_Daily_In_Out_Register_${reportMonth}.xlsx`
+      const objectUrl = URL.createObjectURL(workbook)
+      const link = document.createElement("a")
+      link.href = objectUrl
+      link.download = filename
+      document.body.append(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(objectUrl)
+    } catch (exportError) {
+      setReportError(
+        exportError instanceof Error
+          ? exportError.message
+          : "Unable to download the Monthly In-Time / Out-Time Excel report.",
       )
     } finally {
       setExportingReport(null)
@@ -1068,7 +1099,7 @@ function AttendanceManagement() {
           </Button>
           <Button
             variant="secondary"
-            onClick={() => void downloadReport("in-out")}
+            onClick={() => void downloadMonthlyInOutReport()}
             disabled={!reportMonth || exportingReport !== null}
           >
             {exportingReport === "in-out"

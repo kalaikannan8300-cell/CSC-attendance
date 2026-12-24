@@ -1393,6 +1393,16 @@ function createSingleSheetAttendanceWorkbook({
   ])
 }
 
+export function inOutRegisterFilename(month) {
+  const validated = validateReportMonth(month).month
+  const year = validated.slice(0, 4)
+  const monthName = new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    timeZone: "UTC",
+  }).format(new Date(`${validated}-01T00:00:00Z`))
+  return `CSC_Daily_In_Out_Register_${monthName}_${year}.xlsx`
+}
+
 export function createMonthlyInOutWorkbook(report) {
   const inOutSheet = buildDailyInOutRegisterWorksheet(
     report,

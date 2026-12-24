@@ -25,6 +25,7 @@ import {
   createMonthlyAttendanceWorkbook,
   createMonthlyInOutWorkbook,
   createMonthEndAttendanceWorkbook,
+  inOutRegisterFilename,
   mergeApprovedSecondCheckins,
   validateReportDate,
   validateReportMonth,
@@ -1674,10 +1675,11 @@ export function createPostgresApiServer({
           true,
         )
         const workbook = createMonthlyInOutWorkbook(report)
+        const filename = inOutRegisterFilename(month)
         res.writeHead(200, {
           "Content-Type":
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "Content-Disposition": `attachment; filename="CSC_Daily_In_Out_Register_${month}.xlsx"`,
+          "Content-Disposition": `attachment; filename="${filename}"`,
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
         })
