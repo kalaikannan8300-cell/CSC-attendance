@@ -9,6 +9,7 @@ import {
   createDailyAttendanceWorkbook,
   createMonthlyAttendanceRegisterWorkbook,
   createMonthlyAttendanceWorkbook,
+  createMonthlyInOutWorkbook,
   createMonthEndAttendanceWorkbook,
   formatIndiaTime12Hour,
   mergeApprovedSecondCheckins,
@@ -825,4 +826,81 @@ test("DAILY IN-OUT REGISTER keeps one row per student, preserves multiple approv
 
   // Monthly Attendance Register (Sheet 1) still counts Student 1 Date 01 as 1 present day (not 2)
   assert.equal(report.dailyRows.filter((row) => row.registerNumber === "TEST001" && row.date === "2026-12-01").length, 1)
+})
+
+test("createMonthlyInOutWorkbook exports standalone DAILY IN-OUT REGISTER and preserves distinct sessions by session_id", () => {
+  const attendance = [
+    {
+      session_id: 101,
+      session_source: "primary",
+      student_id: 1,
+      register_number: "TEST001",
+      name: "Test Student One",
+      course: "Course A",
+      attendance_date: "2026-12-01",
+      entry_time: "2026-12-01T03:30:00.000Z", // 09:00 AM IST
+      exit_time: "2026-12-01T07:30:00.000Z", // 01:00 PM IST
+      status: "completed",
+    },
+  ]
+  const merged = mergeApprovedSecondCheckins(attendance, [
+    {
+      session_id: 201,
+      session_source: "second",
+      student_id: 1,
+      register_number: "TEST001",
+      name: "Test Student One",
+      course: "Course A",
+      attendance_date: "2026-12-01",
+      entry_time: "2026-12-01T08:30:00.000Z", // 02:00 PM IST
+      exit_time: "2026-12-01T10:30:00.000Z", // 04:00 PM IST
+      approval_status: "completed",
+    },
+  ])
+  const report = buildMonthlyReportData({
+    month: "2026-12",
+    today: "2026-12-31",
+    students: [
+      {
+        id: 1,
+        register_number: "TEST001",
+        name: "Test Student One",
+        course: "Course A",
+        active: true,
+        created_at: "2020-01-01T00:00:00.000Z",
+      },
+    ],
+    attendance: merged,
+    events: [],
+    approvedLeaves: [],
+    workingDays: [1, 2, 3, 4, 5],
+  })
+
+  assert.equal(report.sessions.length, 2)
+  assert.equal(report.sessions[0].sessionId, 101)
+  assert.equal(report.sessions[1].sessionId, 201)
+
+  const workbook = createMonthlyInOutWorkbook(report)
+  const workbookXml = readZipTextFile(workbook, "xl/workbook.xml")
+  assert.deepEqual(readSheetNames(workbookXml), ["DAILY IN-OUT REGISTER"])
+  assert.match(workbookXml, /DAILY IN-OUT REGISTER'!\$1:\$4/)
+  const sheet1 = readZipTextFile(workbook, "xl/worksheets/sheet1.xml")
+  assert.match(sheet1, /<mergeCell ref="D3:G3"\/>/)
+  assert.match(sheet1, /<mergeCell ref="BN3:BO3"\/>/)
+  assert.equal(readCellText(sheet1, "A3"), "S.No.")
+  assert.equal(readCellText(sheet1, "B3"), "Register Number")
+  assert.equal(readCellText(sheet1, "C3"), "Student Name")
+  assert.equal(readCellText(sheet1, "D3"), "01")
+  assert.equal(readCellText(sheet1, "D4"), "Session 1 In-Time")
+  assert.equal(readCellText(sheet1, "E4"), "Session 1 Out-Time")
+  assert.equal(readCellText(sheet1, "F4"), "Session 2 In-Time")
+  assert.equal(readCellText(sheet1, "G4"), "Session 2 Out-Time")
+  assert.equal(readCellText(sheet1, "D5"), "09:00 AM")
+  assert.equal(readCellText(sheet1, "E5"), "01:00 PM")
+  assert.equal(readCellText(sheet1, "F5"), "02:00 PM")
+  assert.equal(readCellText(sheet1, "G5"), "04:00 PM")
+  assert.equal(readCellText(sheet1, "H3"), "02")
+  assert.equal(readCellText(sheet1, "H4"), "In-Time")
+  assert.equal(readCellText(sheet1, "I4"), "Out-Time")
+  assert.match(sheet1, /xSplit="3" ySplit="4"/)
 })

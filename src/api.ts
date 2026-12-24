@@ -467,6 +467,13 @@ export const reportApi = {
       `/api/admin/reports/monthly-register.xlsx?${params.toString()}`,
     )
   },
+  monthlyInOut: (month: string, course = "") => {
+    const params = new URLSearchParams({ month })
+    if (course) params.set("course", course)
+    return downloadReport(
+      `/api/admin/reports/monthly-in-out.xlsx?${params.toString()}`,
+    )
+  },
 }
 
 async function downloadReport(path: string): Promise<Blob> {
