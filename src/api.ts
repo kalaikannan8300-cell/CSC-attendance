@@ -158,6 +158,12 @@ export type StudentAttendance = {
   status: "present" | "completed"
 }
 
+export type VerifiedStudent = {
+  registerNumber: string
+  name: string
+  active: true
+}
+
 type AttendanceMarkResponse = {
   attendance: {
     id: number
@@ -538,6 +544,12 @@ export type PromotionRecord = {
 }
 
 export const attendanceApi = {
+  lookupStudent: (registerNumber: string, signal?: AbortSignal) =>
+    request<{ student: VerifiedStudent }>(
+      `/api/attendance/student?registerNumber=${encodeURIComponent(registerNumber.trim())}`,
+      { signal },
+    ),
+
   mark: (registerNumber: string, attemptId: string) =>
     request<AttendanceMarkResponse>("/api/attendance", {
       method: "POST",

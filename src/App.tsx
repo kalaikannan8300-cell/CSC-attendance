@@ -4,6 +4,12 @@ import { adminApi, ApiError, attendanceApi, promotionApi } from "./api"
 import type { PromotionRecord } from "./api"
 import { formatIndiaDate, formatIndiaTime } from "./india-time.js"
 import { cloudinaryDeliveryUrl } from "./image-url"
+import {
+  canSubmitAttendance,
+  createStudentVerificationController,
+  INITIAL_STUDENT_VERIFICATION,
+} from "./student-verification"
+import type { StudentVerificationState } from "./student-verification"
 import { Brand, Button, Icon, TextField } from "./ui"
 
 type AttendanceState =
@@ -307,6 +313,9 @@ function StudentLogin({
   setView: (view: AppView) => void
 }) {
   const [registerNumber, setRegisterNumber] = useState("")
+  const [verification, setVerification] = useState<StudentVerificationState>(
+    INITIAL_STUDENT_VERIFICATION,
+  )
   const [state, setState] = useState<AttendanceState>("default")
   const [markedAt, setMarkedAt] = useState<string>()
   const [exitTime, setExitTime] = useState<string>()
@@ -320,6 +329,26 @@ function StudentLogin({
   const [currentTime, setCurrentTime] = useState(() => new Date())
   const loginAttemptId = useRef<string | null>(null)
   const isSubmittingLogin = useRef(false)
+  const verificationController = useRef<ReturnType<
+    typeof createStudentVerificationController
+  > | null>(null)
+
+  useEffect(() => {
+    const controller = createStudentVerificationController({
+      lookup: attendanceApi.lookupStudent,
+      onStateChange: setVerification,
+    })
+    verificationController.current = controller
+    return () => {
+      controller.dispose()
+      verificationController.current = null
+    }
+  }, [])
+
+  const handleRegisterNumberChange = (value: string) => {
+    setRegisterNumber(value)
+    verificationController.current?.setRegisterNumber(value)
+  }
 
   useEffect(() => {
     const interval = window.setInterval(() => setCurrentTime(new Date()), 1000)
@@ -397,6 +426,7 @@ function StudentLogin({
     const timeout = window.setTimeout(() => {
       setState("default")
       setRegisterNumber("")
+      verificationController.current?.reset()
       setMarkedAt(undefined)
       setExitTime(undefined)
       setRequestedAt(undefined)
@@ -459,7 +489,11 @@ function StudentLogin({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (!registerNumber.trim() || isSubmittingLogin.current) return
+    if (
+      !canSubmitAttendance(registerNumber, verification, state, isRestoring) ||
+      isSubmittingLogin.current
+    )
+      return
     isSubmittingLogin.current = true
     const attemptId = loginAttemptId.current ?? crypto.randomUUID()
     loginAttemptId.current = attemptId
@@ -644,6 +678,7 @@ function StudentLogin({
   const reset = () => {
     setState("default")
     setRegisterNumber("")
+    verificationController.current?.reset()
     setMarkedAt(undefined)
     setExitTime(undefined)
     setRequestedAt(undefined)
@@ -695,14 +730,106 @@ function StudentLogin({
               <TextField
                 label="Register Number"
                 value={registerNumber}
-                onChange={setRegisterNumber}
+                onChange={handleRegisterNumberChange}
                 placeholder="Enter your register number"
+                error={
+                  verification.status === "not_found" ||
+                  verification.status === "inactive"
+                }
                 autoFocus
               />
+              <div className="field student-name-field">
+                <label htmlFor="student-name">Student Name</label>
+                <div className="student-name-input-wrap">
+                  <input
+                    id="student-name"
+                    type="text"
+                    value={
+                      verification.status === "verified"
+                        ? verification.studentName
+                        : ""
+                    }
+                    placeholder={
+                      verification.status === "verifying"
+                        ? "Verifying student..."
+                        : "Student name will appear here"
+                    }
+                    readOnly
+                    aria-readonly="true"
+                    aria-busy={verification.status === "verifying"}
+                    aria-describedby="student-verification-status"
+                    className={
+                      verification.status === "verified"
+                        ? "is-verified"
+                        : verification.status === "not_found" ||
+                            verification.status === "inactive" ||
+                            verification.status === "error"
+                          ? "is-invalid"
+                          : ""
+                    }
+                  />
+                  {verification.status === "verifying" && (
+                    <span
+                      className="student-verify-spinner"
+                      aria-hidden="true"
+                    />
+                  )}
+                  {verification.status === "verified" && (
+                    <span
+                      className="student-verified-badge"
+                      aria-label="Student verified"
+                    >
+                      <Icon name="check" />
+                    </span>
+                  )}
+                </div>
+                <div
+                  id="student-verification-status"
+                  className={`student-verify-status is-${verification.status}`}
+                  role={
+                    verification.status === "not_found" ||
+                    verification.status === "inactive" ||
+                    verification.status === "error"
+                      ? "alert"
+                      : "status"
+                  }
+                  aria-live="polite"
+                >
+                  {verification.status === "verifying" ? (
+                    <span>Verifying student...</span>
+                  ) : verification.status === "verified" ? (
+                    <span className="student-verify-ok">
+                      <Icon name="check" />
+                      {verification.studentName
+                        ? "Verified"
+                        : "Student verified"}
+                    </span>
+                  ) : verification.status === "not_found" ||
+                    verification.status === "inactive" ? (
+                    <span>{verification.message}</span>
+                  ) : verification.status === "error" ? (
+                    <>
+                      <span>{verification.message}</span>
+                      <button
+                        type="button"
+                        className="student-verify-retry"
+                        onClick={() => verificationController.current?.retry()}
+                      >
+                        Retry
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+              </div>
               <Button
                 type="submit"
                 disabled={
-                  !registerNumber.trim() || state === "loading" || isRestoring
+                  !canSubmitAttendance(
+                    registerNumber,
+                    verification,
+                    state,
+                    isRestoring,
+                  )
                 }
               >
                 {state === "loading" ? (

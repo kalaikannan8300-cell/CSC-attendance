@@ -144,6 +144,39 @@ test("student check-out uses the same-origin authenticated route without a clien
   assert.equal(result.attendance.status, "completed")
 })
 
+test("student lookup uses the read-only same-origin endpoint with encoded register number and abort signal", async () => {
+  let requestUrl
+  let requestOptions
+  const controller = new AbortController()
+
+  globalThis.fetch = async (url, options) => {
+    requestUrl = url
+    requestOptions = options
+    return new Response(
+      JSON.stringify({
+        student: {
+          registerNumber: "REG/001",
+          name: "Test Student",
+          active: true,
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )
+  }
+
+  const result = await attendanceApi.lookupStudent("  REG/001  ", controller.signal)
+
+  assert.equal(requestUrl, "/api/attendance/student?registerNumber=REG%2F001")
+  assert.equal(requestOptions.credentials, "same-origin")
+  assert.equal(requestOptions.headers.get("X-Requested-With"), "CSCAttendance")
+  assert.equal(requestOptions.signal, controller.signal)
+  assert.deepEqual(result.student, {
+    registerNumber: "REG/001",
+    name: "Test Student",
+    active: true,
+  })
+})
+
 test("student check-in sends the expected same-origin request and parses JSON", async () => {
   let requestUrl
   let requestOptions

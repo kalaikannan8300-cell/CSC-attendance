@@ -1390,6 +1390,48 @@ export function createPostgresApiServer({
         })
       }
 
+      if (req.method === "GET" && url.pathname === "/api/attendance/student") {
+        const registerNumber = requiredString(
+          { registerNumber: url.searchParams.get("registerNumber") ?? "" },
+          "registerNumber",
+          "Register Number",
+          100,
+        ).toUpperCase()
+
+        const result = await queryReadWithTransientRetry(
+          pool,
+          `SELECT register_number, name, active
+           FROM students
+           WHERE lower(register_number)=lower($1)`,
+          [registerNumber],
+        )
+
+        if (!result.rowCount) {
+          return send(res, 404, {
+            error: "Register number not found. Please check your register number.",
+            code: "STUDENT_NOT_FOUND",
+          })
+        }
+
+        const student = result.rows[0]
+
+        if (!student.active) {
+          return send(res, 403, {
+            error:
+              "This student account is inactive and cannot mark attendance. Please contact your CSC administrator.",
+            code: "STUDENT_INACTIVE",
+          })
+        }
+
+        return send(res, 200, {
+          student: {
+            registerNumber: student.register_number,
+            name: student.name,
+            active: true,
+          },
+        })
+      }
+
       const protectedPath =
         url.pathname.startsWith("/api/admin/") ||
         url.pathname.startsWith("/api/students")

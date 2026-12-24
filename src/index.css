@@ -53,6 +53,21 @@ button:focus-visible, input:focus-visible { outline: 3px solid rgba(76, 116, 94,
 .field input::placeholder { color: #a3a8a4; }
 .field input:hover { border-color: #bfc5c0; }
 .field input:focus { outline: none; border-color: #587163; background: white; box-shadow: 0 0 0 4px rgba(75, 110, 91, .1); }
+.field input[readonly] { background: var(--soft); color: var(--ink); cursor: default; padding-right: 46px; }
+.field input[readonly]:hover { border-color: #dcdeda; }
+.field input[readonly]:focus { background: var(--soft); border-color: #bfc5c0; box-shadow: none; }
+.field input[readonly].is-verified { border-color: #66866d; background: #f4f8f4; }
+.field input[readonly].is-invalid { border-color: #c98f8b; background: #fffaf9; }
+.student-name-input-wrap { position: relative; display: flex; align-items: center; }
+.student-verify-spinner { position: absolute; right: 16px; width: 16px; height: 16px; border: 2px solid #d4d9d5; border-top-color: #587163; border-radius: 50%; animation: spin .7s linear infinite; pointer-events: none; }
+.student-verified-badge { position: absolute; right: 15px; width: 22px; height: 22px; display: grid; place-items: center; border-radius: 50%; color: #2f5b44; background: #e3f0e6; pointer-events: none; }
+.student-verified-badge svg { width: 13px; height: 13px; }
+.student-verify-status { min-height: 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 12px; font-weight: 500; line-height: 1.4; color: var(--muted); }
+.student-verify-status:empty { display: none; }
+.student-verify-ok { display: inline-flex; align-items: center; gap: 5px; color: #2f5b44; font-weight: 600; }
+.student-verify-ok svg { width: 14px; height: 14px; }
+.student-verify-status.is-not_found, .student-verify-status.is-inactive, .student-verify-status.is-error { color: var(--danger); }
+.student-verify-retry { padding: 0; border: 0; background: transparent; color: var(--ink); font-size: 12px; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
 .button { min-height: 52px; display: inline-flex; align-items: center; justify-content: center; gap: 10px; border: 1px solid transparent; border-radius: 13px; padding: 0 20px; font-size: 13px; font-weight: 700; transition: transform .15s, background .2s, border-color .2s; }
 .button svg { width: 17px; height: 17px; }
 .button-primary { color: white; background: var(--ink); }
